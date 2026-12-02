@@ -8,10 +8,18 @@ python=${GAIA_DR4_PYTHON:-$GAIA_DR4_ROOT/.venv/bin/python}
 stage=${1:?Specify download, coordinates, prepare, or build}
 selection=${2:-}
 
-if [[ "$selection" == array ]]; then
+if [[ "$selection" == array || "$selection" == array-full ]]; then
     task=${SLURM_ARRAY_TASK_ID:?Submit this stage as a Slurm array}
-    (( task >= 1 && task <= 10 )) || { echo 'Expected a Slurm task from 1 to 10' >&2; exit 2; }
-    printf -v selection 'part%02d' "$task"
+    if [[ "$selection" == array-full && "$stage" != download ]]; then
+        echo 'array-full is only supported for download' >&2
+        exit 2
+    fi
+    if [[ "$selection" == array-full && "$task" == 0 ]]; then
+        selection=astrometry
+    else
+        (( task >= 1 && task <= 10 )) || { echo 'Expected an XP Slurm task from 1 to 10' >&2; exit 2; }
+        printf -v selection 'part%02d' "$task"
+    fi
 fi
 
 build=("$python" -m scripts.gaia_dr4.build --root "$GAIA_DR4_ROOT")

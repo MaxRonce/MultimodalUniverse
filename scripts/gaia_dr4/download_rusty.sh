@@ -34,9 +34,12 @@ esac
 
 cd -- "$root"
 mkdir -p raw/dza manifests
-exec 9>manifests/.dza.lock
-flock -n 9 || { printf 'A Gaia DR4 DZA process is already using %s\n' "$root" >&2; exit 1; }
-printf '%s\n' "${urls[@]}" > "manifests/dza-$selection.urls"
+# Share the legacy global lock so an older serial downloader cannot overlap.
+exec 9>>manifests/.dza.lock
+flock -sn 9 || { printf 'An older Gaia DR4 downloader is still using %s\n' "$root" >&2; exit 1; }
+inventory=$(mktemp "manifests/.dza-$selection.XXXXXX")
+printf '%s\n' "${urls[@]}" > "$inventory"
+mv -- "$inventory" "manifests/dza-$selection.urls"
 
 curl_args=(--fail --location --proto '=https' --proto-redir '=https'
     --retry 5 --retry-delay 10 --connect-timeout 15
@@ -85,16 +88,22 @@ download_archive() {
     printf 'Validée  %s\n' "raw/dza/$name"
 }
 
-for url in "${urls[@]}"; do
-    name=${url##*/}
+process_archive() (
+    local url=$1 name=${1##*/} bytes
+
+    if [[ "$action" != plan ]]; then
+        exec 8>>"manifests/.$name.lock"
+        flock -n 8 || { printf 'Another process is using %s\n' "$name" >&2; return 1; }
+    fi
+
     if [[ "$action" == verify ]]; then
         sha256sum --check -- "manifests/$name.sha256"
-        continue
+        return
     fi
 
     if [[ "$action" == download && -f "raw/dza/$name" && -f "manifests/$name.sha256" ]]; then
         printf 'Déjà validée  %s\n' "raw/dza/$name"
-        continue
+        return
     fi
 
     bytes=$(remote_size "$url") || bytes=''
@@ -102,4 +111,8 @@ for url in "${urls[@]}"; do
     if [[ "$action" == download ]]; then
         download_archive "$url" "$name" "$bytes"
     fi
+)
+
+for url in "${urls[@]}"; do
+    process_archive "$url"
 done
