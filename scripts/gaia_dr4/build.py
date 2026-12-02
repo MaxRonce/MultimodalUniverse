@@ -257,68 +257,85 @@ def prepare(root, run, part, max_rows):
         return load_pixel(position_path, pixel)
 
     def build(stage):
-        seen = kept = 0
-        lengths = {band: Counter() for band in BANDS}
-
-        def batches(missing):
-            nonlocal seen, kept
-            for batch in archive_batches(archive.path, XP_INPUT_COLUMNS):
-                if max_rows is not None:
-                    batch = batch.slice(0, max_rows - seen)
-                ids = batch["source_id"]
-                ra, dec, valid = positions_for(ids, lookup)
-                mask = pa.array(valid)
-                if not valid.all():
-                    np.savetxt(missing, ids.to_numpy()[~valid], fmt="%d")
-                seen += batch.num_rows
-                kept += int(valid.sum())
-                arrays = [ids, pa.array(ra), pa.array(dec)]
-                for band in BANDS:
-                    coefficients = batch[f"{band}_coefficients"]
-                    reported = pc.value_counts(
-                        pc.list_value_length(coefficients.filter(mask))
-                    )
-                    for entry in reported.to_pylist():
-                        length = entry["values"]
-                        lengths[band]["null" if length is None else str(length)] += (
-                            entry["counts"]
-                        )
-                    arrays.extend([batch[f"{band}_basis_function_id"], coefficients])
-                native = pa.RecordBatch.from_arrays(arrays, names=XP_SCHEMA.names)
-                if valid.any():
-                    yield indexed(native.filter(mask), XP_SCHEMA)
-                if max_rows is not None and seen >= max_rows:
-                    break
-
-        with (stage / "missing_positions.txt").open("w", encoding="utf-8") as missing:
-            write_shards(batches(missing), stage / "data", XP_SCHEMA)
-        if not seen:
-            raise ValueError(f"No XP rows found in {archive.path}")
-        return {
-            "xp_rows": seen,
-            "rows": kept,
-            "missing_positions": seen - kept,
-            "lengths": lengths,
-        }
+        batches = archive_batches(archive.path, XP_INPUT_COLUMNS)
+        return prepare_xp_batches(stage, batches, lookup, max_rows)
 
     return publish_shards(run / "prepared" / part, identity, build)
+
+
+def prepare_xp_batches(stage, input_batches, lookup, max_rows):
+    seen = kept = 0
+    lengths = {band: Counter() for band in BANDS}
+
+    def batches(missing):
+        nonlocal seen, kept
+        for batch in input_batches:
+            if max_rows is not None:
+                batch = batch.slice(0, max_rows - seen)
+            ids = batch["source_id"]
+            ra, dec, valid = positions_for(ids, lookup)
+            mask = pa.array(valid)
+            if not valid.all():
+                np.savetxt(missing, ids.to_numpy()[~valid], fmt="%d")
+            seen += batch.num_rows
+            kept += int(valid.sum())
+            arrays = [ids, pa.array(ra), pa.array(dec)]
+            for band in BANDS:
+                coefficients = batch[f"{band}_coefficients"]
+                reported = pc.value_counts(pc.list_value_length(coefficients.filter(mask)))
+                for entry in reported.to_pylist():
+                    length = entry["values"]
+                    lengths[band]["null" if length is None else str(length)] += entry["counts"]
+                arrays.extend([batch[f"{band}_basis_function_id"], coefficients])
+            native = pa.RecordBatch.from_arrays(arrays, names=XP_SCHEMA.names)
+            if valid.any():
+                yield indexed(native.filter(mask), XP_SCHEMA)
+            if max_rows is not None and seen >= max_rows:
+                break
+
+    with (stage / "missing_positions.txt").open("w", encoding="utf-8") as missing:
+        write_shards(batches(missing), stage / "data", XP_SCHEMA)
+    if not seen:
+        raise ValueError(f"No XP rows found for {stage.name}")
+    return {
+        "xp_rows": seen,
+        "rows": kept,
+        "missing_positions": seen - kept,
+        "lengths": lengths,
+    }
 
 
 def audit(run, mode, allow_missing, expected_rows, highest_order, pixel_threshold):
     from hats.pixel_math import healpix_shim as hp
 
     source = run / "prepared"
-    parts = ("pilot",) if mode == "pilot" else PARTS
-    if not source.is_dir() or {path.name for path in source.iterdir()} != set(parts):
+    plan_path = run / "esa-plan.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path.is_file() else None
+    if plan is not None and plan["mode"] != mode:
+        raise ValueError(f"ESA preparation mode differs from the requested build: {plan_path}")
+    if plan is not None:
+        parts = tuple(plan["regions"])
+    else:
+        parts = ("pilot",) if mode == "pilot" else PARTS
+    present = {path.name for path in source.iterdir()} if source.is_dir() else set()
+    if present != set(parts):
         raise ValueError(
-            f"Expected exactly these completed preparation directories in {source}: {parts}"
+            f"Expected {len(parts):,} completed parts in {source}. "
+            f"Missing: {sorted(set(parts) - present)[:10]}. "
+            f"Unexpected: {sorted(present - set(parts))[:10]}."
         )
     reports = {part: read_report(source / part) for part in parts}
-    if any(
-        report["input"]["positions"] != reports[parts[0]]["input"]["positions"]
-        for report in reports.values()
-    ):
-        raise ValueError("Prepared parts use different position indexes")
+    if plan is not None:
+        for part, report in reports.items():
+            inputs = {"region": part, "manifests": plan["manifests"], "max_rows": plan["max_rows"]}
+            if report["input"] != inputs:
+                raise ValueError(f"Prepared ESA region has different inputs: {part}")
+    else:
+        if any(
+            report["input"]["positions"] != reports[parts[0]]["input"]["positions"]
+            for report in reports.values()
+        ):
+            raise ValueError("Prepared parts use different position indexes")
     if mode == "full" and any(
         report["input"]["max_rows"] is not None for report in reports.values()
     ):
@@ -371,7 +388,7 @@ def audit(run, mode, allow_missing, expected_rows, highest_order, pixel_threshol
     for report in reports.values():
         for band in BANDS:
             lengths[band].update(report["lengths"][band])
-    return {
+    result = {
         "rows": rows,
         "xp_rows": xp_rows,
         "missing_positions": xp_rows - rows,
@@ -379,6 +396,11 @@ def audit(run, mode, allow_missing, expected_rows, highest_order, pixel_threshol
         "lengths": lengths,
         "parts": reports,
     }
+    if plan is not None:
+        result.update(
+            esa_plan=plan, http_bytes=sum(report["http_bytes"] for report in reports.values())
+        )
+    return result
 
 
 def verify_sample(collection, source, expected_rows):
@@ -389,7 +411,10 @@ def verify_sample(collection, source, expected_rows):
     primary = collection / collection.name
     if hats.read_hats(primary).catalog_info.total_rows != expected_rows:
         raise ValueError("HATS catalog row count differs from the prepared data")
-    for part in sorted(source.iterdir()):
+    parts = sorted(source.iterdir())
+    if len(parts) > 10:
+        parts = [parts[i] for i in np.linspace(0, len(parts) - 1, num=10, dtype=int)]
+    for part in parts:
         shard = next(iter(sorted(part.rglob("*.parquet"))), None)
         if shard is None:
             continue
@@ -469,7 +494,7 @@ def ingest(args):
         collection / "gaia-dr4-xp-build.json",
         {
             **report,
-            "archive_source": ARCHIVE_SOURCE,
+            "archive_source": report.get("esa_plan", {}).get("source", ARCHIVE_SOURCE),
             "release": "Gaia DR4",
             "mode": args.mode,
             "xp_product": "XpContinuousMeanSpectrum",

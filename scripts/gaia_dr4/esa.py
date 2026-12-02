@@ -1,0 +1,318 @@
+"""Prepare Gaia DR4 XP and positions directly from the ESA VOParquet CDN."""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import NamedTuple
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import urllib3
+from filelock import FileLock
+
+from scripts.gaia_dr4.build import (
+    BATCH_ROWS,
+    INDEX_SHIFT,
+    POSITION_COLUMNS,
+    XP_INPUT_COLUMNS,
+    atomic_json,
+    positive,
+    prepare_xp_batches,
+    publish_shards,
+)
+
+CDN = "https://cdn.gea.esac.esa.int/Gaia/gdr4/"
+PRODUCTS = {
+    "positions": "All-source/AllSourceAstrometry",
+    "xp": "Spectroscopy/XpContinuousMeanSpectrum",
+}
+PARQUET_PATH = re.compile(
+    r"data/region=([0-9AB][0-3]{2,6})/sector_[0-9]+/[A-Za-z0-9_]+\.parquet"
+)
+
+
+class ParquetObject(NamedTuple):
+    path: str
+    size: int
+
+
+@dataclass
+class Transfer:
+    bytes: int = 0
+    requests: int = 0
+    files: int = 0
+
+
+class RangeFile(io.RawIOBase):
+    def __init__(self, http, url, size, transfer):
+        self.http = http
+        self.url = url
+        self.size = size
+        self.transfer = transfer
+        self.position = 0
+        self.etag = None
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.position
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        start = {io.SEEK_SET: 0, io.SEEK_CUR: self.position, io.SEEK_END: self.size}
+        position = start[whence] + offset
+        if position < 0:
+            raise ValueError(f"Negative seek in {self.url}")
+        self.position = position
+        return position
+
+    def read(self, length=-1):
+        remaining = max(0, self.size - self.position)
+        length = remaining if length < 0 else min(length, remaining)
+        if length == 0:
+            return b""
+        end = self.position + length - 1
+        headers = {
+            "Range": f"bytes={self.position}-{end}",
+            "Accept-Encoding": "identity",
+        }
+        expected = f"bytes {self.position}-{end}/{self.size}"
+        # urllib3 retries connection and status failures. Retry a broken body
+        # separately because exact headers must be checked before reading it.
+        for attempt in range(3):
+            response = self.http.request(
+                "GET", self.url, headers=headers, preload_content=False, redirect=False
+            )
+            try:
+                etag = response.headers.get("ETag")
+                content_range = response.headers.get("Content-Range")
+                if response.status != 206 or content_range != expected:
+                    raise ValueError(
+                        f"Invalid HTTP range for {self.url}: {response.status}, {content_range}"
+                    )
+                if self.etag is not None and etag != self.etag:
+                    raise ValueError(f"Source changed while reading {self.url}")
+                self.etag = etag
+                data = response.read(length)
+                if len(data) != length:
+                    raise urllib3.exceptions.ProtocolError(f"Short HTTP range for {self.url}")
+                self.position += length
+                self.transfer.bytes += length
+                self.transfer.requests += 1
+                return data
+            except urllib3.exceptions.HTTPError:
+                if attempt == 2:
+                    raise
+            finally:
+                response.close()
+                response.release_conn()
+            time.sleep(2**attempt)
+
+
+def inventory(sizes, checksums):
+    groups = defaultdict(list)
+    paths = set()
+    md5 = {}
+    for line in checksums.decode("ascii").splitlines():
+        digest, raw_path = line.split()
+        path = raw_path.removeprefix("./")
+        if path in md5 or not re.fullmatch(r"[a-fA-F0-9]{32}", digest):
+            raise ValueError(f"Invalid checksum entry: {line}")
+        md5[path] = digest
+    for line in sizes.decode("ascii").splitlines():
+        raw_path, size = line.split()
+        path = raw_path.removeprefix("./")
+        match = PARQUET_PATH.fullmatch(path)
+        if match is None or path not in md5 or path in paths or int(size) < 1:
+            raise ValueError(f"Invalid size entry: {line}")
+        paths.add(path)
+        groups[match[1]].append(ParquetObject(path, int(size)))
+    if not groups or paths != md5.keys():
+        raise ValueError("ESA size and checksum inventories list different Parquet files")
+    return {region: sorted(objects) for region, objects in groups.items()}
+
+
+def load_inventories(root, http):
+    directory = root / "manifests" / "esa"
+    directory.mkdir(parents=True, exist_ok=True)
+    inventories = {}
+    documents = {}
+    with FileLock(directory / "download.lock", timeout=900):
+        for label, product in PRODUCTS.items():
+            contents = []
+            for name in ("_data_file_sizes.txt", "_MD5SUM.txt"):
+                relative = f"{product}/{name}"
+                target = directory / relative
+                if not target.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    url = CDN + relative
+                    print(f"Fetching inventory {url}", flush=True)
+                    response = http.request("GET", url, redirect=False)
+                    if response.status != 200:
+                        raise ValueError(
+                            f"Cannot read ESA inventory {url}: HTTP {response.status}"
+                        )
+                    temporary = target.with_suffix(".part")
+                    temporary.write_bytes(response.data)
+                    temporary.replace(target)
+                data = target.read_bytes()
+                contents.append(data)
+                documents[relative] = hashlib.sha256(data).hexdigest()
+            inventories[label] = inventory(*contents)
+    return inventories, documents
+
+
+def remote_batches(http, product, objects, columns, region, transfer):
+    pixel = int(region[0], 16) * 4 ** (len(region) - 1) + int(region[1:], 4)
+    shift = 59 - 2 * (len(region) - 1)
+    for obj in objects:
+        transfer.files += 1
+        url = f"{CDN}{PRODUCTS[product]}/{obj.path}"
+        with RangeFile(http, url, obj.size, transfer) as stream:
+            parquet = pq.ParquetFile(stream, pre_buffer=False)
+            for batch in parquet.iter_batches(
+                columns=columns, batch_size=BATCH_ROWS, use_threads=False
+            ):
+                ids = batch["source_id"]
+                if ids.null_count or np.any(ids.to_numpy() >> shift != pixel):
+                    raise ValueError(f"Unexpected source_id outside ESA region {region}: {url}")
+                yield batch
+
+
+def position_lookup(batches):
+    table = pa.Table.from_batches(batches)
+    ids, ra, dec = [table[column].to_numpy() for column in POSITION_COLUMNS]
+    order = np.argsort(ids)
+    ids, ra, dec = ids[order], ra[order], dec[order]
+    if not len(ids) or np.any(ids[1:] == ids[:-1]):
+        raise ValueError("ESA region has empty or duplicate astrometric source IDs")
+
+    def lookup(pixel):
+        start, end = np.searchsorted(ids, [pixel << INDEX_SHIFT, (pixel + 1) << INDEX_SHIFT])
+        return ids[start:end], ra[start:end], dec[start:end]
+
+    return lookup, len(ids)
+
+
+def prepare_region(run, region, inventories, plan, http):
+    started = time.perf_counter()
+    identity = {
+        "region": region,
+        "manifests": plan["manifests"],
+        "max_rows": plan["max_rows"],
+    }
+
+    def build(stage):
+        transfer = Transfer()
+        batches = remote_batches(
+            http, "positions", inventories["positions"][region], POSITION_COLUMNS, region, transfer
+        )
+        lookup, position_rows = position_lookup(batches)
+        batches = remote_batches(
+            http, "xp", inventories["xp"][region], XP_INPUT_COLUMNS, region, transfer
+        )
+        with closing(batches):
+            report = prepare_xp_batches(stage, batches, lookup, plan["max_rows"])
+        elapsed = time.perf_counter() - started
+        print(
+            f"Region {region}: {report['rows']:,}/{report['xp_rows']:,} XP rows, "
+            f"{transfer.bytes:,} bytes in {elapsed:.1f} s "
+            f"({transfer.bytes / (1024**2 * elapsed):.1f} MiB/s)",
+            flush=True,
+        )
+        return {
+            **report,
+            "position_rows": position_rows,
+            "http_bytes": transfer.bytes,
+            "http_ranges": transfer.requests,
+            "source_files_read": transfer.files,
+        }
+
+    return publish_shards(run / "prepared" / region, identity, build)
+
+
+def prepare(root, mode, workers, shards, shard, max_rows):
+    retries = urllib3.Retry(
+        total=5,
+        backoff_factor=1,
+        status_forcelist=(429, 500, 502, 503, 504),
+    )
+    with urllib3.PoolManager(
+        maxsize=workers,
+        block=True,
+        retries=retries,
+        timeout=urllib3.Timeout(connect=10, read=90),
+        headers={"User-Agent": "MultimodalUniverse-Gaia-DR4/1.0"},
+    ) as http:
+        inventories, documents = load_inventories(root, http)
+        regions = sorted(inventories["xp"]) if mode == "full" else ["000"]
+        if set(regions) - inventories["positions"].keys():
+            raise ValueError("ESA astrometry inventory is missing an XP region")
+        plan = {
+            "source": CDN,
+            "mode": mode,
+            "manifests": documents,
+            "regions": regions,
+            "max_rows": max_rows,
+        }
+        run = root / "work" / "esa" / mode
+        run.mkdir(parents=True, exist_ok=True)
+        plan_path = run / "esa-plan.json"
+        with FileLock(run / "plan.lock", timeout=120):
+            if not plan_path.exists():
+                atomic_json(plan_path, plan)
+            elif json.loads(plan_path.read_text(encoding="utf-8")) != plan:
+                raise ValueError(f"ESA plan has different inputs: {plan_path}")
+        ordered = sorted(
+            regions, key=lambda region: -sum(obj.size for obj in inventories["xp"][region])
+        )
+        assigned = ordered[shard::shards]
+        print(
+            f"Preparing {len(assigned):,} of {len(regions):,} ESA regions "
+            f"(shard {shard + 1}/{shards}, {workers} workers)",
+            flush=True,
+        )
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(
+                lambda region: prepare_region(run, region, inventories, plan, http), assigned
+            ):
+                pass
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--mode", required=True, choices=("pilot", "full"))
+    parser.add_argument("--workers", type=positive)
+    parser.add_argument("--shards", type=positive, default=1)
+    parser.add_argument(
+        "--shard", type=int, default=os.environ.get("SLURM_ARRAY_TASK_ID", "0")
+    )
+    parser.add_argument("--max-rows", type=positive)
+    args = parser.parse_args(argv)
+    if not 0 <= args.shard < args.shards:
+        parser.error("--shard must be between 0 and --shards minus one")
+    workers = args.workers or (1 if args.mode == "pilot" else 4)
+    if args.mode == "pilot" and (args.shards != 1 or workers != 1):
+        parser.error("the pilot uses one shard and one worker")
+    if args.mode == "full" and args.max_rows is not None:
+        parser.error("--max-rows is only available in pilot mode")
+    limit = (args.max_rows or 50_000) if args.mode == "pilot" else None
+    prepare(args.root, args.mode, workers, args.shards, args.shard, limit)
+
+
+if __name__ == "__main__":
+    main()

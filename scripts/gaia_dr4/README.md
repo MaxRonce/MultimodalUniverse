@@ -27,6 +27,44 @@ export GAIA_DR4_PYTHON="$GAIA_DR4_ROOT/.venv/bin/python"
 
 Vérifier le quota du projet Polymathic en plus de l’espace du système de fichiers. Le venv, les entrées, les sorties et les checkpoints doivent être visibles depuis tous les nœuds du job. Ajouter les options de compte et de partition de l’allocation locale à `SLURM_OPTIONS` si nécessaire. [Documentation Flatiron](https://sciware.flatironinstitute.org/40_SummerIntro/cluster.html)
 
+## Télécharger depuis le CDN ESA
+
+Le chemin ESA lit les Parquet officiels par requêtes HTTP Range. Il récupère les cinq champs XP et les trois champs astrométriques utiles, joint les positions aux coefficients par région HEALPix et écrit les lots prêts pour HATS. Sur deux fichiers sondés, ces champs représentent environ **1,6 To sur tout le ciel** par extrapolation des tailles de colonnes compressées. Le débit réel dépend du nombre de requêtes et de la concurrence. Le pilote affiche les octets lus et le débit de préparation. [XP ESA](https://cdn.gea.esac.esa.int/?prefix=Gaia/gdr4/Spectroscopy/XpContinuousMeanSpectrum/) · [Astrométrie ESA](https://cdn.gea.esac.esa.int/?prefix=Gaia/gdr4/All-source/AllSourceAstrometry/)
+
+Depuis le clone sur Rusty, mettre à jour le code et l’environnement, puis soumettre le pilote de la région `000`. Le pilote traite au plus 50 000 spectres.
+
+```bash
+git pull --ff-only
+export GAIA_DR4_ROOT=/mnt/ceph/users/polymathic/external_data/astro/Gaia_DR4
+export GAIA_DR4_PYTHON="$GAIA_DR4_ROOT/.venv/bin/python"
+test -x "$GAIA_DR4_PYTHON" || python3 -m venv "$GAIA_DR4_ROOT/.venv"
+"$GAIA_DR4_PYTHON" -m pip install -r hats-requirements.txt 'lsdb>=0.9,<0.10'
+mkdir -p "$GAIA_DR4_ROOT/logs"
+
+ESA_PILOT=$(sbatch --parsable --partition=gen --job-name=gaia-esa-pilot \
+  --time=02:00:00 --cpus-per-task=1 --mem=8G \
+  --output="$GAIA_DR4_ROOT/logs/%x-%j.log" \
+  --wrap='bash scripts/gaia_dr4/slurm_rusty.sh esa-prepare pilot && bash scripts/gaia_dr4/slurm_rusty.sh esa-build pilot --debug')
+sacct -X -j "${ESA_PILOT%%;*}" --format=JobID,State,ExitCode,Elapsed
+```
+
+Le pilote publie `hats/esa/gaia_dr4_xp_pilot/` sous la racine Gaia. Après validation, lancer la production. L’exemple répartit les régions en 32 lots, avec jusqu’à deux tâches Slurm et quatre lectures concurrentes par tâche.
+
+```bash
+runner=scripts/gaia_dr4/slurm_rusty.sh
+ESA_PREP=$(sbatch --parsable --partition=gen --job-name=gaia-esa-prep \
+  --array='0-31%2' --time=1-00:00:00 --cpus-per-task=1 --mem=12G \
+  --output="$GAIA_DR4_ROOT/logs/%x-%A_%a.log" \
+  "$runner" esa-prepare full --shards 32 --workers 4) &&
+ESA_HATS=$(sbatch --parsable --partition=gen --job-name=gaia-esa-hats \
+  --dependency="afterok:${ESA_PREP%%;*}" \
+  --time=2-00:00:00 --cpus-per-task=16 --mem=128G \
+  --output="$GAIA_DR4_ROOT/logs/%x-%j.log" "$runner" esa-build full) &&
+printf 'Préparation %s\nHATS %s\n' "$ESA_PREP" "$ESA_HATS"
+```
+
+Les inventaires officiels de tailles et de MD5 sont conservés dans `manifests/esa/`. Les rapports enregistrent les SHA-256 de ces inventaires, le nombre de régions et les octets effectivement lus. Les MD5 des fichiers complets restent ceux publiés par l’ESA, puisque seules certaines colonnes traversent le réseau. Les régions terminées dans `work/esa/full/prepared/` sont réutilisées lors d’une relance. Relancer les indices Slurm en échec avec le même `--shards 32`. Si une dépendance a échoué, resoumettre le build une fois toutes les régions prêtes. Le catalogue est publié dans `hats/esa/gaia_dr4_xp/`.
+
 ## 2. Repartir des archives déjà téléchargées
 
 Le build lit les dix archives `XpContinuousMeanSpectrum-part01.tar` à `XpContinuousMeanSpectrum-part10.tar` et `AllSourceAstrometry.tar` sous `$GAIA_DR4_ROOT/raw/dza/`. Si les onze archives sont déjà présentes, ce bloc contrôle leur présence, crée les reçus de validation qui manquent et soumet le build tout ciel sans retélécharger les TAR. Il réutilise l’index de positions et les préparations déjà terminées.
@@ -163,4 +201,4 @@ print(catalog.cone_search(45.0, 0.0, 60.0).head(3))
 PY
 ```
 
-Les données Gaia DR4 sont diffusées sous **CC BY-NC 3.0 IGO**. Crédit **ESA/Gaia/DPAC**, avec le DZA comme source des archives utilisées ici. La fiche du HATS dérivé doit signaler la sélection des champs et la conversion en HATS. Pour un usage commercial, l’ESA renvoie aux conditions des archives scientifiques et à une demande d’autorisation. [Licence et crédits Gaia](https://www.cosmos.esa.int/web/gaia-users/license) · [Conditions ESA](https://www.cosmos.esa.int/web/esdc/terms-and-conditions)
+Les données Gaia DR4 sont diffusées sous **CC BY-NC 3.0 IGO**. Crédit **ESA/Gaia/DPAC**. Le rapport du build indique le distributeur utilisé. La fiche du HATS dérivé doit signaler la sélection des champs et la conversion en HATS. Pour un usage commercial, l’ESA renvoie aux conditions des archives scientifiques et à une demande d’autorisation. [Licence et crédits Gaia](https://www.cosmos.esa.int/web/gaia-users/license) · [Conditions ESA](https://www.cosmos.esa.int/web/esdc/terms-and-conditions)

@@ -5,7 +5,7 @@ set -euo pipefail
 cd -- "${GAIA_DR4_REPO:-${SLURM_SUBMIT_DIR:-$PWD}}"
 export GAIA_DR4_ROOT=${GAIA_DR4_ROOT:-/mnt/ceph/users/polymathic/external_data/astro/Gaia_DR4}
 python=${GAIA_DR4_PYTHON:-$GAIA_DR4_ROOT/.venv/bin/python}
-stage=${1:?Specify download, coordinates, prepare, or build}
+stage=${1:?Specify download, coordinates, prepare, build, esa-prepare, or esa-build}
 selection=${2:-}
 
 if [[ "$selection" == array || "$selection" == array-full ]]; then
@@ -35,15 +35,26 @@ case "$stage" in
         fi
         exec "${build[@]}" prepare --run "$GAIA_DR4_ROOT/work/$mode" --part "$selection" "${extra[@]}"
         ;;
-    build)
+    esa-prepare)
+        case "$selection" in pilot|full) ;; *) echo 'Specify pilot or full' >&2; exit 2 ;; esac
+        shift 2
+        exec "$python" -m scripts.gaia_dr4.esa --root "$GAIA_DR4_ROOT" --mode "$selection" "$@"
+        ;;
+    build|esa-build)
         case "$selection" in pilot|full) ;; *) echo 'Specify pilot or full' >&2; exit 2 ;; esac
         shift 2
         workers=${GAIA_DR4_WORKERS:-${SLURM_CPUS_PER_TASK:-4}}
+        work="$GAIA_DR4_ROOT/work/$selection"
+        output="$GAIA_DR4_ROOT/hats"
+        if [[ "$stage" == esa-build ]]; then
+            work="$GAIA_DR4_ROOT/work/esa/$selection"
+            output="$GAIA_DR4_ROOT/hats/esa"
+        fi
         if [[ -n "${SLURM_TMPDIR:-}" ]]; then
             export DASK_TEMPORARY_DIRECTORY=${DASK_TEMPORARY_DIRECTORY:-$SLURM_TMPDIR}
         fi
-        exec "${build[@]}" build --mode "$selection" --run "$GAIA_DR4_ROOT/work/$selection" \
-            --output "$GAIA_DR4_ROOT/hats" --workers "$workers" \
+        exec "${build[@]}" build --mode "$selection" --run "$work" \
+            --output "$output" --workers "$workers" \
             --code-revision "$(git rev-parse HEAD)" "$@"
         ;;
     *) printf 'Unknown stage: %s\n' "$stage" >&2; exit 2 ;;

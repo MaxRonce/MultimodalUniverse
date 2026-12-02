@@ -1,0 +1,68 @@
+import hashlib
+import io
+from types import SimpleNamespace
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from scripts.gaia_dr4 import build, esa
+from scripts.gaia_dr4.test_build import xp
+
+
+def test_esa_regions_resume_and_feed_the_hats_audit(tmp_path, monkeypatch):
+    objects = {}
+    seen = []
+    second_pixel = 1 << (59 - 2 * 2)
+    position_tables = [
+        pa.table({"source_id": [2, 1], "ra": [40.0, 20.0], "dec": [0.0, 1.0]}),
+        pa.table({"source_id": [second_pixel], "ra": [60.0], "dec": [2.0]}),
+    ]
+    for product, tables in (
+        ("positions", position_tables),
+        ("xp", [xp([1, 2]), xp([second_pixel])]),
+    ):
+        base = f"{esa.CDN}{esa.PRODUCTS[product]}/"
+        sizes, checksums = [], []
+        for region, table in zip(("000", "001"), tables, strict=True):
+            name = f"data/region={region}/sector_001/chunk.parquet"
+            stream = io.BytesIO()
+            pq.write_table(table, stream)
+            data = stream.getvalue()
+            objects[base + name] = data
+            sizes.append(f"./{name}\t{len(data)}\n")
+            checksums.append(f"{hashlib.md5(data, usedforsecurity=False).hexdigest()}  ./{name}\n")
+        objects[base + "_data_file_sizes.txt"] = "".join(sizes).encode()
+        objects[base + "_MD5SUM.txt"] = "".join(checksums).encode()
+
+    def request(self, method, url, headers=None, **options):
+        blob = objects[url]
+        seen.append(url)
+        if headers is None:
+            return SimpleNamespace(status=200, data=blob)
+        first, last = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+        data = io.BytesIO(blob[first : last + 1])
+        return SimpleNamespace(
+            status=206,
+            headers={"Content-Range": f"bytes {first}-{last}/{len(blob)}"},
+            read=data.read,
+            close=data.close,
+            release_conn=lambda: None,
+        )
+
+    monkeypatch.setattr(esa.urllib3.PoolManager, "request", request)
+    esa.prepare(tmp_path, "full", 1, 2, 0, None)
+    run = tmp_path / "work/esa/full"
+    with pytest.raises(ValueError, match="Missing:"):
+        build.audit(run, "full", False, 3, 4, 100)
+    esa.prepare(tmp_path, "full", 1, 2, 1, None)
+    requests = len(seen)
+    esa.prepare(tmp_path, "full", 1, 1, 0, None)
+    assert len(seen) == requests
+    result = build.audit(run, "full", False, 3, 4, 100)
+    assert result["rows"] == 3
+    assert result["esa_plan"]["source"] == esa.CDN
+    source = next((run / "prepared/000/data/0").glob("*.parquet"))
+    row = pq.ParquetFile(source).read().to_pylist()[0]
+    assert (row["source_id"], row["ra"], row["dec"]) == (1, 20.0, 1.0)
+    assert row["bp_coefficients"] == xp([1])["bp_coefficients"].to_pylist()[0]
