@@ -6,7 +6,7 @@ Les dix archives XP et l’archive de positions représentent **21,58 To bruts**
 
 ## 1. Cloner le fork et installer l’environnement
 
-Sur Rusty, utiliser Python 3.11 ou 3.12. Exécuter les commandes de soumission depuis la racine du clone.
+Sur Rusty, charger explicitement le module Python 3.11 et exécuter les commandes de soumission depuis la racine du clone. PyArrow 24 nécessite au moins Python 3.10. [Modules Rusty](https://sciware.flatironinstitute.org/40_SummerIntro/cluster.html) · [PyArrow 24](https://pypi.org/project/pyarrow/24.0.0/)
 
 ```bash
 export GAIA_DR4_ROOT=/mnt/ceph/users/polymathic/external_data/astro/Gaia_DR4
@@ -18,9 +18,9 @@ git clone --branch codex/gaia-dr4-xp --single-branch \
   "$HOME/MultimodalUniverse-gaia-dr4"
 cd "$HOME/MultimodalUniverse-gaia-dr4"
 
-python3 --version
-python3 -m venv "$GAIA_DR4_ROOT/.venv"
-export GAIA_DR4_PYTHON="$GAIA_DR4_ROOT/.venv/bin/python"
+module load python/3.11
+python3.11 -m venv "$GAIA_DR4_ROOT/.venv-py311"
+export GAIA_DR4_PYTHON="$GAIA_DR4_ROOT/.venv-py311/bin/python"
 "$GAIA_DR4_PYTHON" -m pip install -r hats-requirements.txt 'lsdb>=0.9,<0.10'
 "$GAIA_DR4_PYTHON" -m scripts.gaia_dr4.build --help
 ```
@@ -36,8 +36,9 @@ Depuis le clone sur Rusty, mettre à jour le code et l’environnement, puis sou
 ```bash
 git pull --ff-only
 export GAIA_DR4_ROOT=/mnt/ceph/users/polymathic/external_data/astro/Gaia_DR4
-export GAIA_DR4_PYTHON="$GAIA_DR4_ROOT/.venv/bin/python"
-test -x "$GAIA_DR4_PYTHON" || python3 -m venv "$GAIA_DR4_ROOT/.venv"
+module load python/3.11
+export GAIA_DR4_PYTHON="$GAIA_DR4_ROOT/.venv-py311/bin/python"
+test -x "$GAIA_DR4_PYTHON" || python3.11 -m venv "$GAIA_DR4_ROOT/.venv-py311"
 "$GAIA_DR4_PYTHON" -m pip install -r hats-requirements.txt 'lsdb>=0.9,<0.10'
 mkdir -p "$GAIA_DR4_ROOT/logs"
 
