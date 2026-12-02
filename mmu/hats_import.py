@@ -326,7 +326,7 @@ def _run_pipeline(arguments, client, n_workers, debug, *, sparse_mapping=False):
                 if sparse_mapping:
                     from mmu._hats_mapping import SparseMappingClient
 
-                    mapper = SparseMappingClient(active)
+                    mapper = SparseMappingClient(active, max_in_flight=16 if debug else max(16, n_workers))
                 pipeline_with_client(arguments, mapper if mapper is not None else active)
                 if mapper is not None:
                     mapper.finish_mapping()
