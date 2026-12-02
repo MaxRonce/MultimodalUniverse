@@ -27,7 +27,53 @@ export GAIA_DR4_PYTHON="$GAIA_DR4_ROOT/.venv/bin/python"
 
 Vérifier le quota du projet Polymathic en plus de l’espace du système de fichiers. Le venv, les entrées, les sorties et les checkpoints doivent être visibles depuis tous les nœuds du job. Ajouter les options de compte et de partition de l’allocation locale à `SLURM_OPTIONS` si nécessaire. [Documentation Flatiron](https://sciware.flatironinstitute.org/40_SummerIntro/cluster.html)
 
-## 2. Vérifier le miroir et soumettre le pilote
+## 2. Repartir des archives déjà téléchargées
+
+Le build lit les dix archives `XpContinuousMeanSpectrum-part01.tar` à `XpContinuousMeanSpectrum-part10.tar` et `AllSourceAstrometry.tar` sous `$GAIA_DR4_ROOT/raw/dza/`. Si les onze archives sont déjà présentes, ce bloc contrôle leur présence, crée les reçus de validation qui manquent et soumet le build tout ciel sans retélécharger les TAR. Il réutilise l’index de positions et les préparations déjà terminées.
+
+```bash
+SLURM_OPTIONS=()   # Exemple selon l’allocation : (--account=MON_COMPTE --partition=MA_PARTITION)
+runner=scripts/gaia_dr4/slurm_rusty.sh
+submit() {
+  local job
+  job=$(sbatch --parsable "${SLURM_OPTIONS[@]}" \
+    --output="$GAIA_DR4_ROOT/logs/%x-%j.log" "$@") || return
+  printf '%s\n' "${job%%;*}"
+}
+
+build_from_existing_archives() {
+  local archive needs_receipts=0
+  local index_deps=()
+  RECEIPTS=''
+  for archive in XpContinuousMeanSpectrum-part{01..10}.tar AllSourceAstrometry.tar; do
+    if [[ ! -s "$GAIA_DR4_ROOT/raw/dza/$archive" ]]; then
+      printf 'Archive absente ou vide : %s\n' "$archive" >&2
+      return 1
+    fi
+    [[ -s "$GAIA_DR4_ROOT/manifests/$archive.sha256" ]] || needs_receipts=1
+  done
+  if (( needs_receipts )); then
+    RECEIPTS=$(submit --job-name=gaia-receipts --time=2-00:00:00 --mem=2G \
+      "$runner" download full) || return
+    index_deps=(--dependency="afterok:$RECEIPTS")
+  fi
+  COORDS=$(submit --job-name=gaia-index-pos "${index_deps[@]}" \
+    --time=2-00:00:00 --cpus-per-task=4 --mem=24G "$runner" coordinates) &&
+  PREP_XP=$(submit --job-name=gaia-prep-xp --array='1-10%4' \
+    --dependency="afterok:$COORDS" --time=2-00:00:00 --cpus-per-task=4 --mem=32G \
+    "$runner" prepare array) &&
+  HATS_FULL=$(submit --job-name=gaia-hats-full --dependency="afterok:$PREP_XP" \
+    --time=2-00:00:00 --cpus-per-task=16 --mem=128G "$runner" build full) &&
+  printf 'Reçus %s\nIndex %s\nPréparation %s\nHATS %s\n' \
+    "${RECEIPTS:-déjà présents}" "$COORDS" "$PREP_XP" "$HATS_FULL"
+}
+
+build_from_existing_archives
+```
+
+Le job `gaia-receipts` relit uniquement les archives dont le reçu manque. Il valide leur contenu TAR et calcule les empreintes locales. Suivre ensuite les jobs avec `sacct -j "$HATS_FULL" --format=JobID,State,ExitCode,Elapsed` et consulter la section de vérification ci-dessous. Le pilote reste disponible avec l’archive `XpContinuousMeanSpectrum-000.tar` et les étapes `prepare pilot` puis `build pilot --debug` après l’index de positions.
+
+## 3. Vérifier le miroir et soumettre le pilote depuis zéro
 
 ```bash
 SLURM_OPTIONS=()   # Exemple selon l’allocation : (--account=MON_COMPTE --partition=MA_PARTITION)
@@ -71,7 +117,7 @@ cat "$GAIA_DR4_ROOT/hats/gaia_dr4_xp_pilot/gaia-dr4-xp-build.json"
 du -sh "$GAIA_DR4_ROOT/hats/gaia_dr4_xp_pilot"
 ```
 
-## 3. Produire le HATS tout ciel
+## 4. Télécharger les archives de production et produire le HATS tout ciel
 
 Les dix tâches de téléchargement tournent une à la fois, au débit maximal de 25 Mio/s utilisé dans les commandes DZA. Prévoir environ **9,5 jours de transfert brut** pour le jeu complet à ce débit, puis la préparation et le build. Ajuster les allocations au débit réseau, à la mémoire et aux contraintes des partitions disponibles. L’exemple démarre quatre tâches de projection simultanées et utilise un nœud pour HATS.
 
@@ -88,10 +134,10 @@ printf 'Téléchargement %s\nPréparation %s\nHATS %s\n' "$DL_XP" "$PREP_XP" "$H
 
 Le build contrôle le nombre de lignes XP attendu, l’unicité des identifiants et le nombre de lignes du plus gros pixel. Si des positions sont absentes ou invalides, il s’arrête avec le nombre d’exclusions. Examiner les fichiers `work/full/prepared/part*/missing_positions.txt` et relancer `build full --allow-missing-positions` si ces exclusions sont acceptées pour l’entraînement. Les exclusions restent traçables dans les rapports.
 
-## 4. Vérifier, reprendre et ouvrir avec LSDB
+## 5. Vérifier, reprendre et ouvrir avec LSDB
 
 ```bash
-sacct -j "$DL_XP,$PREP_XP,$HATS_FULL" --format=JobID,State,ExitCode,Elapsed
+sacct -j "$PREP_XP,$HATS_FULL" --format=JobID,State,ExitCode,Elapsed
 cat "$GAIA_DR4_ROOT/hats/gaia_dr4_xp/gaia-dr4-xp-build.json"
 du -sh "$GAIA_DR4_ROOT"/{raw/dza,index,work,hats}
 ```
@@ -113,4 +159,4 @@ print(catalog.cone_search(45.0, 0.0, 60.0).head(3))
 PY
 ```
 
-Les données proviennent de la mission Gaia de l’ESA, traitées par le DPAC et distribuées ici par le DZA. [Crédit et conditions d’utilisation Gaia](https://www.cosmos.esa.int/web/gaia/data-users)
+Les données Gaia DR4 sont diffusées sous **CC BY-NC 3.0 IGO**. Crédit **ESA/Gaia/DPAC**, avec le DZA comme source des archives utilisées ici. La fiche du HATS dérivé doit signaler la sélection des champs et la conversion en HATS. Pour un usage commercial, l’ESA renvoie aux conditions des archives scientifiques et à une demande d’autorisation. [Licence et crédits Gaia](https://www.cosmos.esa.int/web/gaia-users/license) · [Conditions ESA](https://www.cosmos.esa.int/web/esdc/terms-and-conditions)
