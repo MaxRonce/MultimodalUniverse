@@ -497,9 +497,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
     stages = parser.add_subparsers(dest="stage", required=True)
-    stages.add_parser(
-        "coordinates", help="Build the projected source_id → position index"
-    )
+    stages.add_parser("coordinates", help="Index projected astrometry by source_id")
     prep = stages.add_parser(
         "prepare", help="Prepare a single XP archive as Parquet shards"
     )
