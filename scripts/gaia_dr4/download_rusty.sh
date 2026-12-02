@@ -5,6 +5,7 @@ export LC_ALL=C
 root=${GAIA_DR4_ROOT:-/mnt/ceph/users/polymathic/external_data/astro/Gaia_DR4}
 base=https://xrootd01.desrc.tudastro.de:1095/data-gaia
 user_agent=Gaia-DR4-Portal-Client/1.0
+rate=${GAIA_DR4_LIMIT_RATE:-25M}
 action=${1:-}
 selection=${2:-}
 xp_urls=()
@@ -31,6 +32,11 @@ case "$action" in
     plan|download|verify) ;;
     *) usage ;;
 esac
+
+if [[ ! "$rate" =~ ^(0|[1-9][0-9]*[kKmMgGtTpP]?)$ ]]; then
+    printf 'GAIA_DR4_LIMIT_RATE must be a curl speed such as 25M or 0 for no client cap\n' >&2
+    exit 2
+fi
 
 cd -- "$root"
 mkdir -p raw/dza manifests
@@ -64,7 +70,8 @@ download_archive() {
 
     if [[ ! -f "$file" ]]; then
         if [[ -z "$bytes" || ! -f "$partial" || $(stat -c '%s' -- "$partial") != "$bytes" ]]; then
-            curl "${curl_args[@]}" --limit-rate 25M --speed-limit 10000 --speed-time 30 \
+            printf 'Transfer %s (curl --limit-rate %s)\n' "$name" "$rate"
+            curl "${curl_args[@]}" --limit-rate "$rate" --speed-limit 10000 --speed-time 30 \
                 --continue-at - --output "$partial" "$url"
         fi
         file=$partial

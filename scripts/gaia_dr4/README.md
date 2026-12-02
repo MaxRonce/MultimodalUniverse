@@ -121,7 +121,9 @@ du -sh "$GAIA_DR4_ROOT/hats/gaia_dr4_xp_pilot"
 
 Les dix tâches de téléchargement tournent une à la fois, au débit maximal de 25 Mio/s utilisé dans les commandes DZA. Prévoir environ **9,5 jours de transfert brut** pour le jeu complet à ce débit, puis la préparation et le build. Ajuster les allocations au débit réseau, à la mémoire et aux contraintes des partitions disponibles. L’exemple démarre quatre tâches de projection simultanées et utilise un nœud pour HATS.
 
-Pour un transfert parallèle, soumettre `download array-full` avec `--array='0-10%5'`. La tâche `0` télécharge les positions et les tâches `1` à `10` les archives XP, avec au plus cinq transferts simultanés et un verrou par archive. Le débit par transfert reste limité à 25 Mio/s. Réduire la concurrence si le miroir renvoie des erreurs de surcharge ou si le débit agrégé cesse d’augmenter. Les fichiers `.part` reprennent au même emplacement. Si un job lancé avec l’ancien verrou global tourne encore, finir ou arrêter ce job avant de lancer le tableau parallèle. [Portail DZA](https://gaia.dzastro.de/)
+Pour un transfert parallèle, soumettre `download array-full` avec `--array='0-10%5'`. La tâche `0` télécharge les positions et les tâches `1` à `10` les archives XP, avec au plus cinq transferts simultanés et un verrou par archive. Réduire la concurrence si le miroir renvoie des erreurs de surcharge ou si le débit agrégé cesse d’augmenter. Les fichiers `.part` reprennent au même emplacement. Si un job lancé avec l’ancien verrou global tourne encore, finir ou arrêter ce job avant de lancer le tableau parallèle. [Portail DZA](https://gaia.dzastro.de/)
+
+`GAIA_DR4_LIMIT_RATE` permet de régler le plafond curl par transfert. Le défaut `25M` reprend le réglage du portail DZA. Exporter `GAIA_DR4_LIMIT_RATE=0` avant la soumission pour tester sans plafond client, ou `GAIA_DR4_LIMIT_RATE=100M` pour 100 Mio/s. La valeur s’applique aux nouvelles soumissions Slurm et le débit reste lié au miroir et au réseau. [Option curl](https://curl.se/docs/manpage.html#--limit-rate)
 
 ```bash
 DL_XP=$(submit --job-name=gaia-dl-xp --array='1-10%1' \
