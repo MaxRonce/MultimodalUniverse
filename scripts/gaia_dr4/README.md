@@ -19,9 +19,10 @@ git clone --branch codex/gaia-dr4-xp --single-branch \
 cd "$HOME/MultimodalUniverse-gaia-dr4"
 
 module load python/3.11
-python3.11 -m venv "$GAIA_DR4_ROOT/.venv-py311"
+command -v uv >/dev/null || module load uv
+uv venv --python "$(command -v python3.11)" "$GAIA_DR4_ROOT/.venv-py311"
 export GAIA_DR4_PYTHON="$GAIA_DR4_ROOT/.venv-py311/bin/python"
-"$GAIA_DR4_PYTHON" -m pip install -r hats-requirements.txt 'lsdb>=0.9,<0.10'
+uv pip install --python "$GAIA_DR4_PYTHON" -r hats-requirements.txt 'lsdb>=0.9,<0.10'
 "$GAIA_DR4_PYTHON" -m scripts.gaia_dr4.build --help
 ```
 
@@ -31,15 +32,25 @@ Vérifier le quota du projet Polymathic en plus de l’espace du système de fic
 
 Le chemin ESA lit les Parquet officiels par requêtes HTTP Range. Il récupère les cinq champs XP et les trois champs astrométriques utiles, joint les positions aux coefficients par région HEALPix et écrit les lots prêts pour HATS. Sur deux fichiers sondés, ces champs représentent environ **1,6 To sur tout le ciel** par extrapolation des tailles de colonnes compressées. Le débit réel dépend du nombre de requêtes et de la concurrence. Le pilote affiche les octets lus et le débit de préparation. [XP ESA](https://cdn.gea.esac.esa.int/?prefix=Gaia/gdr4/Spectroscopy/XpContinuousMeanSpectrum/) · [Astrométrie ESA](https://cdn.gea.esac.esa.int/?prefix=Gaia/gdr4/All-source/AllSourceAstrometry/)
 
+Pour lancer la préparation tout ciel dans un dossier temporaire dédié, exécuter ce bloc sur Rusty. Le script crée son propre environnement via `uv`, avec `get-pip.py` comme solution de repli, puis soumet un tableau de 32 lots. Quatre tâches tournent au maximum, avec huit lectures concurrentes par tâche. Le chemin du dossier et le numéro du job s’affichent à la soumission. [Environnements uv](https://docs.astral.sh/uv/pip/environments/) · [Installation pip](https://pip.pypa.io/en/stable/installation/)
+
+```bash
+cd "$HOME/MultimodalUniverse-gaia-dr4"
+git pull --ff-only
+module load python/3.11
+bash scripts/gaia_dr4/submit_esa_rusty.sh
+```
+
 Depuis le clone sur Rusty, mettre à jour le code et l’environnement, puis soumettre le pilote de la région `000`. Le pilote traite au plus 50 000 spectres.
 
 ```bash
 git pull --ff-only
 export GAIA_DR4_ROOT=/mnt/ceph/users/polymathic/external_data/astro/Gaia_DR4
 module load python/3.11
+command -v uv >/dev/null || module load uv
 export GAIA_DR4_PYTHON="$GAIA_DR4_ROOT/.venv-py311/bin/python"
-test -x "$GAIA_DR4_PYTHON" || python3.11 -m venv "$GAIA_DR4_ROOT/.venv-py311"
-"$GAIA_DR4_PYTHON" -m pip install -r hats-requirements.txt 'lsdb>=0.9,<0.10'
+test -x "$GAIA_DR4_PYTHON" || uv venv --python "$(command -v python3.11)" "$GAIA_DR4_ROOT/.venv-py311"
+uv pip install --python "$GAIA_DR4_PYTHON" -r hats-requirements.txt 'lsdb>=0.9,<0.10'
 mkdir -p "$GAIA_DR4_ROOT/logs"
 
 ESA_PILOT=$(sbatch --parsable --partition=gen --job-name=gaia-esa-pilot \
