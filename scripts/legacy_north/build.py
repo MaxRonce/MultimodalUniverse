@@ -1,4 +1,4 @@
-"""Run the resumable DR11 North pipeline from raw FITS to a HATS collection."""
+"""Run the resumable Legacy North pipeline from raw FITS to a HATS collection."""
 
 import argparse
 import heapq
@@ -9,11 +9,16 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
-from .archive import ARCHIVE, atomic_json, download_brick, load_json, parallel_download
+from .archive import (
+    RELEASE_BY_CODE,
+    RELEASES,
+    atomic_json,
+    download_brick,
+    load_json,
+    parallel_download,
+)
 from .catalog import make_plan, prepare_sweep, seed, signature
 from .extract import extract_prefixes, read_checkpoint, state_paths
-
-CATALOG = "legacysurvey_dr11_north"
 
 
 def _assign(weights, index, count):
@@ -82,7 +87,7 @@ def preflight(run, plan, order, threshold, workers):
     return report, next(iter(files))
 
 
-def verify_sample(collection, source, expected_rows):
+def verify_sample(collection, catalog_name, source, expected_rows):
     import hats
     import lsdb
 
@@ -90,7 +95,7 @@ def verify_sample(collection, source, expected_rows):
     original = next(
         pq.ParquetFile(source).iter_batches(batch_size=1, columns=names)
     ).to_pylist()[0]
-    primary = collection / CATALOG
+    primary = collection / catalog_name
     if hats.read_hats(primary).catalog_info.total_rows != expected_rows:
         raise ValueError("HATS catalog row count differs from the extraction")
     result = lsdb.open_catalog(
@@ -111,12 +116,12 @@ def verify_sample(collection, source, expected_rows):
             raise ValueError(f"HATS changed the sampled {key} stamp")
 
 
-def ingest(args, plan, report, sample):
+def ingest(args, release, plan, report, sample):
     from mmu.hats_import import write_hats_from_parquet_dir
 
     kwargs = {
         "output_path": args.output_root,
-        "catalog_name": CATALOG,
+        "catalog_name": release.catalog_name,
         "pixel_threshold": args.pixel_threshold,
         "lowest_healpix_order": args.lowest_order,
         "highest_healpix_order": args.highest_order,
@@ -139,11 +144,13 @@ def ingest(args, plan, report, sample):
     else:
         primary = write_hats_from_parquet_dir(source, debug=args.debug, **kwargs)
     collection = Path(primary).parent
-    verify_sample(collection, sample, report["rows"])
+    verify_sample(collection, release.catalog_name, sample, report["rows"])
     atomic_json(
         collection / "north-build.json",
         {
             **report,
+            "release": release.name,
+            "release_id": release.code,
             "archive": plan["archive"],
             "sweep_inventory_sha256": plan["inventory"],
             "plan_sha256": signature(plan),
@@ -170,10 +177,11 @@ def main(argv=None):
         "--run", required=True, type=Path, help="persistent build directory"
     )
     phases = parser.add_subparsers(dest="phase", required=True)
-    initial = phases.add_parser(
-        "seed", help="pin the published DR11 North sweep inventory"
+    initial = phases.add_parser("seed", help="pin the published North sweep inventory")
+    initial.add_argument("--release", choices=RELEASES, default="dr11")
+    initial.add_argument(
+        "--archive", help="mirror of the selected release's north directory"
     )
-    initial.add_argument("--archive", default=ARCHIVE)
     initial.add_argument(
         "--sweep", action="append", help="exact sweep basename for a bounded pilot"
     )
@@ -215,12 +223,15 @@ def main(argv=None):
     args.raw, args.run = args.raw.resolve(), args.run.resolve()
 
     if args.phase == "seed":
-        print(seed(args.run, args.raw, args.sweep, args.archive))
+        print(
+            seed(args.run, args.raw, RELEASES[args.release], args.sweep, args.archive)
+        )
         return
     if hasattr(args, "task") and not 0 <= args.task < args.tasks:
         parser.error("--task must be in [0, --tasks)")
+    inventory = load_json(args.run / "inventory.json")
+    release = RELEASE_BY_CODE[inventory["release"]]
     if args.phase == "sweeps":
-        inventory = load_json(args.run / "inventory.json")
         names = sorted(inventory["sweeps"])[args.task :: args.tasks]
         operation = partial(
             prepare_sweep, raw=args.raw, run=args.run, inventory=inventory
@@ -243,6 +254,8 @@ def main(argv=None):
         return
 
     plan = load_json(args.run / "plan.json")
+    if plan["inventory"] != signature(inventory):
+        raise ValueError("The plan belongs to a different sweep inventory")
     if args.phase == "coadds":
         bricks = sorted(
             brick
@@ -250,7 +263,9 @@ def main(argv=None):
             for batch in entry["batches"]
             for brick, _ in batch
         )[args.task :: args.tasks]
-        operation = partial(download_brick, root=args.raw, archive=plan["archive"])
+        operation = partial(
+            download_brick, root=args.raw, release=release, archive=plan["archive"]
+        )
         for done, _ in enumerate(parallel_download(bricks, operation, args.workers), 1):
             if done % 25 == 0:
                 print(f"Verified {done:,}/{len(bricks):,} bricks", flush=True)
@@ -283,7 +298,7 @@ def main(argv=None):
         )
         print(json.dumps(report, indent=2), flush=True)
         if args.phase == "ingest":
-            ingest(args, plan, report, sample)
+            ingest(args, release, plan, report, sample)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 # Submit the full DAG or execute one of its Slurm stages.
 set -euo pipefail
 
-phase=${1:?Use submit, seed, sweeps, plan, coadds, extract, or ingest}
+phase=${1:?Use submit, download, build, seed, sweeps, plan, coadds, extract, or ingest}
 shift
 script=scripts/legacy_north/slurm.sh
 : "${NORTH_RAW:?Set NORTH_RAW to a shared archive cache}"
@@ -16,7 +16,7 @@ for path in "$NORTH_RAW" "$NORTH_RUN" "$NORTH_OUT"; do
 done
 
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
-if [[ "$phase" == submit ]]; then
+if [[ "$phase" == submit || "$phase" == download || "$phase" == build ]]; then
     cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 else
     cd "${SLURM_SUBMIT_DIR:-$PWD}"
@@ -42,44 +42,54 @@ submit() {
     local stage=$1 result
     shift
     result=$(sbatch --parsable --export=ALL --kill-on-invalid-dep=yes --job-name="north-$stage" \
-        --output="$NORTH_RUN/logs/$stage-%A_%a.log" "${site_options[@]}" "$@" "$script" "$stage")
+        --output="$NORTH_RUN/logs/$stage-%A_%a.log" "${site_options[@]}" "$@" "$script" "$stage") || return
     printf '%s\n' "${result%%;*}"
 }
 
 case "$phase" in
-    submit)
+    submit|download|build)
         site_options=("$@")
         mkdir -p "$NORTH_RUN/logs" "$NORTH_OUT"
-        seed_job=$(submit seed --cpus-per-task=1 --mem=2G --time="${NORTH_SEED_TIME:-00:20:00}")
-        printf 'seed %s\n' "$seed_job"
-        sweeps_job=$(submit sweeps --dependency="afterok:$seed_job" \
-            --array="0-$((sweep_tasks - 1))%${NORTH_SWEEP_ACTIVE:-8}" \
-            --cpus-per-task="${NORTH_SWEEP_WORKERS:-4}" --mem="${NORTH_SWEEP_MEM:-12G}" \
-            --time="${NORTH_SWEEP_TIME:-06:00:00}")
-        printf 'sweeps %s\n' "$sweeps_job"
-        plan_job=$(submit plan --dependency="afterok:$sweeps_job" --cpus-per-task=1 \
-            --mem=8G --time="${NORTH_PLAN_TIME:-00:30:00}")
-        printf 'plan %s\n' "$plan_job"
-        coadds_job=$(submit coadds --dependency="afterok:$plan_job" \
-            --array="0-$((transfer_tasks - 1))%${NORTH_TRANSFER_ACTIVE:-8}" \
-            --cpus-per-task="${NORTH_TRANSFER_CPUS:-4}" --mem="${NORTH_TRANSFER_MEM:-8G}" \
-            --time="${NORTH_TRANSFER_TIME:-24:00:00}")
-        printf 'coadds %s\n' "$coadds_job"
-        extract_job=$(submit extract --dependency="afterok:$coadds_job" \
-            --array="0-$((extract_tasks - 1))%${NORTH_EXTRACT_ACTIVE:-24}" \
-            --cpus-per-task="${NORTH_EXTRACT_CPUS:-8}" --mem="${NORTH_EXTRACT_MEM:-24G}" \
-            --time="${NORTH_EXTRACT_TIME:-24:00:00}")
-        printf 'extract %s\n' "$extract_job"
-        hats_job=$(submit ingest --dependency="afterok:$extract_job" \
-            --nodes="$hats_nodes" --ntasks-per-node=1 --cpus-per-task="$hats_cpus" \
-            --mem="$hats_memory" --time="${NORTH_HATS_TIME:-48:00:00}")
-        printf 'ingest %s\n' "$hats_job"
+        dependencies=()
+        if [[ "$phase" != build ]]; then
+            seed_job=$(submit seed --cpus-per-task=1 --mem=2G --time="${NORTH_SEED_TIME:-00:20:00}")
+            printf 'seed %s\n' "$seed_job"
+            sweeps_job=$(submit sweeps --dependency="afterok:$seed_job" \
+                --array="0-$((sweep_tasks - 1))%${NORTH_SWEEP_ACTIVE:-8}" \
+                --cpus-per-task="${NORTH_SWEEP_WORKERS:-4}" --mem="${NORTH_SWEEP_MEM:-12G}" \
+                --time="${NORTH_SWEEP_TIME:-06:00:00}")
+            printf 'sweeps %s\n' "$sweeps_job"
+            plan_job=$(submit plan --dependency="afterok:$sweeps_job" --cpus-per-task=1 \
+                --mem=8G --time="${NORTH_PLAN_TIME:-00:30:00}")
+            printf 'plan %s\n' "$plan_job"
+            coadds_job=$(submit coadds --dependency="afterok:$plan_job" \
+                --array="0-$((transfer_tasks - 1))%${NORTH_TRANSFER_ACTIVE:-8}" \
+                --cpus-per-task="${NORTH_TRANSFER_CPUS:-4}" --mem="${NORTH_TRANSFER_MEM:-8G}" \
+                --time="${NORTH_TRANSFER_TIME:-24:00:00}")
+            printf 'coadds %s\n' "$coadds_job"
+            dependencies=(--dependency="afterok:$coadds_job")
+        fi
+        if [[ "$phase" != download ]]; then
+            if [[ "$phase" == build && ! -s "$NORTH_RUN/plan.json" ]]; then
+                echo 'Run the download stages before submitting the build.' >&2
+                exit 2
+            fi
+            extract_job=$(submit extract "${dependencies[@]}" \
+                --array="0-$((extract_tasks - 1))%${NORTH_EXTRACT_ACTIVE:-24}" \
+                --cpus-per-task="${NORTH_EXTRACT_CPUS:-8}" --mem="${NORTH_EXTRACT_MEM:-24G}" \
+                --time="${NORTH_EXTRACT_TIME:-24:00:00}")
+            printf 'extract %s\n' "$extract_job"
+            hats_job=$(submit ingest --dependency="afterok:$extract_job" \
+                --nodes="$hats_nodes" --ntasks-per-node=1 --cpus-per-task="$hats_cpus" \
+                --mem="$hats_memory" --time="${NORTH_HATS_TIME:-48:00:00}")
+            printf 'ingest %s\n' "$hats_job"
+        fi
         ;;
     seed)
         args=()
         if [[ -n ${NORTH_ARCHIVE_URL:-} ]]; then args+=(--archive "$NORTH_ARCHIVE_URL"); fi
         if [[ -n ${NORTH_PILOT_SWEEP:-} ]]; then args+=(--sweep "$NORTH_PILOT_SWEEP"); fi
-        exec "${python_cmd[@]}" seed "${args[@]}" "$@"
+        exec "${python_cmd[@]}" seed --release "${NORTH_RELEASE:-dr11}" "${args[@]}" "$@"
         ;;
     sweeps)
         exec "${python_cmd[@]}" sweeps --task "${SLURM_ARRAY_TASK_ID:-0}" --tasks "$sweep_tasks" \

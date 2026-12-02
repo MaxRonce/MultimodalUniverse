@@ -1,4 +1,4 @@
-"""Select the DR11 North parent sample and distribute its bricks across workers."""
+"""Select the North parent sample and distribute its bricks across workers."""
 
 import hashlib
 import json
@@ -13,10 +13,9 @@ from astropy.io import fits
 from filelock import FileLock
 
 from .archive import (
-    ARCHIVE,
     BANDS,
     BRICK_RE,
-    SWEEP_DIR,
+    RELEASE_BY_CODE,
     atomic_json,
     download,
     fingerprint,
@@ -24,7 +23,6 @@ from .archive import (
     sweep_inventory,
 )
 
-RELEASE = 11011
 SIZE = 160
 SELECTION_VERSION = 1
 Z_FLUX_LIMIT = 10 ** ((22.5 - 21.0) / 2.5)
@@ -62,27 +60,35 @@ def signature(value):
     ).hexdigest()
 
 
-def seed(run, raw, selected_sweeps=None, archive=ARCHIVE):
+def seed(run, raw, release, selected_sweeps=None, archive=None):
     inventory = run / "inventory.json"
+    archive = (archive or release.archive).rstrip("/")
     run.mkdir(parents=True, exist_ok=True)
     with FileLock(str(inventory) + ".lock"):
-        sweeps = sweep_inventory(raw, archive)
+        existing = load_json(inventory) if inventory.exists() else None
+        if existing and (
+            existing["release"] != release.code or existing["archive"] != archive
+        ):
+            raise ValueError(
+                f"Release or archive differs from {inventory}; use a fresh run directory"
+            )
+        sweeps = sweep_inventory(raw, release, archive)
         if selected_sweeps:
             absent = set(selected_sweeps) - set(sweeps)
             if absent:
                 raise ValueError(f"Unknown North sweeps: {sorted(absent)}")
             sweeps = {name: sweeps[name] for name in sorted(set(selected_sweeps))}
         value = {
-            "release": RELEASE,
+            "release": release.code,
             "selection_version": SELECTION_VERSION,
-            "archive": archive.rstrip("/"),
+            "archive": archive,
             "sweeps": sweeps,
         }
-        if inventory.exists() and load_json(inventory) != value:
+        if existing is not None and existing != value:
             raise ValueError(
                 f"Inventory differs from {inventory}; use a fresh run directory"
             )
-        if not inventory.exists():
+        if existing is None:
             atomic_json(inventory, value)
     return inventory
 
@@ -112,6 +118,7 @@ def _arrow(data, indices):
 
 
 def prepare_sweep(name, raw, run, inventory):
+    release = RELEASE_BY_CODE[inventory["release"]]
     output = run / "parent" / Path(name).with_suffix(".parquet")
     marker = output.with_suffix(".json")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -127,7 +134,7 @@ def prepare_sweep(name, raw, run, inventory):
             return state["selected"]
         path = download(
             raw,
-            SWEEP_DIR / name,
+            release.sweep_dir / name,
             inventory["sweeps"][name],
             archive=inventory["archive"],
         )
@@ -158,8 +165,10 @@ def prepare_sweep(name, raw, run, inventory):
                         start = items[0][1]
                         expected_rows = sum(count for _, _, count in items)
                         table = _arrow(sources, indices[start : start + expected_rows])
-                        if np.any(table["release"].to_numpy() != RELEASE):
-                            raise ValueError(f"Unexpected source release in {name}")
+                        if np.any(table["release"].to_numpy() != release.code):
+                            raise ValueError(
+                                f"Unexpected source release in {name}; expected {release.code}"
+                            )
                         writer.write_table(table, row_group_size=expected_rows)
                         groups[prefix] = {
                             "group": group,

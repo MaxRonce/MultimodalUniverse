@@ -8,20 +8,52 @@ import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
 import requests
 from filelock import FileLock
 
-ARCHIVE = "https://portal.nersc.gov/cfs/cosmo/data/legacysurvey/dr11/north/"
-SWEEP_DIR = Path("sweep/11.0")
-SWEEP_SUMS = SWEEP_DIR / "legacysurvey_dr11_north_sweep_11.0.sha256sum"
+ARCHIVE = "https://portal.nersc.gov/cfs/cosmo/data/legacysurvey"
 BRICK_RE = re.compile(r"[0-9]{4}[pm][0-9]{3}\Z")
 SWEEP_RE = re.compile(r"sweep-[0-9]{3}[pm][0-9]{3}-[0-9]{3}[pm][0-9]{3}\.fits\Z")
 BANDS = ("g", "r", "z")
 BLOCK_SIZE = 4 * 1024**2
 _SESSIONS = threading.local()
+
+
+@dataclass(frozen=True)
+class NorthRelease:
+    name: str
+    code: int
+    sweep_version: str
+
+    @property
+    def archive(self):
+        return f"{ARCHIVE}/{self.name}/north"
+
+    @property
+    def sweep_dir(self):
+        return Path("sweep") / self.sweep_version
+
+    @property
+    def sweep_manifest(self):
+        return (
+            self.sweep_dir
+            / f"legacysurvey_{self.name}_north_sweep_{self.sweep_version}.sha256sum"
+        )
+
+    @property
+    def catalog_name(self):
+        return f"legacysurvey_{self.name}_north"
+
+
+RELEASES = {
+    "dr9": NorthRelease("dr9", 9011, "9.0"),
+    "dr11": NorthRelease("dr11", 11011, "11.0"),
+}
+RELEASE_BY_CODE = {release.code: release for release in RELEASES.values()}
 
 
 def atomic_json(path, value):
@@ -127,7 +159,7 @@ def _transfer(url, partial, expected):
         return digest.hexdigest() if expected else None
 
 
-def download(root, relative, expected=None, *, archive=ARCHIVE):
+def download(root, relative, expected=None, *, archive):
     """Verify once, then use a stat-backed receipt on the shared raw cache."""
     path = root / relative
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,7 +179,10 @@ def download(root, relative, expected=None, *, archive=ARCHIVE):
             digest = hashlib.sha256()
             _hash_prefix(path, digest)
             if digest.hexdigest() != expected:
-                raise ValueError(f"Cached file failed SHA256 verification: {path}")
+                raise ValueError(
+                    f"Cached file failed SHA256 verification: {path}. "
+                    "Inspect the existing file before retrying."
+                )
             atomic_json(receipt, state)
             return path
         for attempt in range(5):
@@ -174,8 +209,8 @@ def download(root, relative, expected=None, *, archive=ARCHIVE):
                 time.sleep(2**attempt)
 
 
-def sweep_inventory(root, archive=ARCHIVE):
-    entries = checksums(download(root, SWEEP_SUMS, archive=archive))
+def sweep_inventory(root, release, archive):
+    entries = checksums(download(root, release.sweep_manifest, archive=archive))
     sweeps = {
         name: digest
         for name, digest in sorted(entries.items())
@@ -198,10 +233,12 @@ def brick_products(brick):
     }
 
 
-def download_brick(brick, root, archive):
+def download_brick(brick, root, release, archive):
     products = brick_products(brick)
     base = next(iter(products.values())).parent
-    manifest = base / f"legacysurvey_dr11_north_coadd_{brick[:3]}_{brick}.sha256sum"
+    manifest = (
+        base / f"legacysurvey_{release.name}_north_coadd_{brick[:3]}_{brick}.sha256sum"
+    )
     sums = checksums(download(root, manifest, archive=archive))
     missing = [path.name for path in products.values() if path.name not in sums]
     if missing:
