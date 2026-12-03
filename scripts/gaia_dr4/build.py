@@ -465,7 +465,8 @@ def ingest(args):
         args.highest_order,
         args.pixel_threshold,
     )
-    name = "gaia_dr4_xp" if args.mode == "full" else "gaia_dr4_xp_pilot"
+    default_name = "gaia_dr4_xp" if args.mode == "full" else "gaia_dr4_xp_pilot"
+    name = args.catalog_name or default_name
     source = args.run / "prepared"
     collection = args.output / name
     options = {
@@ -536,6 +537,7 @@ def main(argv=None):
     )
     build.add_argument("--run", required=True, type=Path)
     build.add_argument("--output", required=True, type=Path)
+    build.add_argument("--catalog-name", help="Directory and collection name below --output")
     build.add_argument("--mode", required=True, choices=("pilot", "full"))
     build.add_argument("--allow-missing-positions", action="store_true")
     build.add_argument("--expected-rows", type=positive)
