@@ -1158,3 +1158,38 @@ sample against Butler-generated cutouts for:
 Record that comparison, the git commit, saved ADQL, manifest identity, build
 contract, validation report, Slurm receipt, and final HATS row count as the
 dataset provenance bundle.
+## Resume a Rusty mirror with batched TAP discovery
+
+The optional `--discovery tap` mode batches DP2 ObsCore queries for the
+outstanding patch-band products. It only changes product discovery: DataLink,
+FITS validation, checksums, output paths and SQLite statuses are shared with
+the default SIA mode. Missing or ambiguous TAP rows use the normal exact SIA
+lookup. If TAP fails or returns a truncated batch, the downloader stops before
+starting downloads. Use a token with both `read:tap` and `read:image`.
+
+Use the existing run directory, including its original catalog, manifest and
+coadds. Wait for the previous downloader to exit and cancel any queued
+continuations for that same run before switching. The Slurm script uses the
+existing Rusty `.download.lock`; exit code 75 means the lock is held.
+
+```bash
+export RUN=/mnt/ceph/users/polymathic/mronceray/lsst_dp2_raw_ext06
+export REPO="$HOME/MultimodalUniverse-dp2-tap"
+# Set REPO to your checkout of the TAP branch. It reuses the original venv.
+(
+  read -rsp 'Rubin token (TAP and image): ' RSP_TOKEN && echo || exit 1
+  export RSP_TOKEN
+  sbatch --parsable --export=ALL --chdir="$REPO" \
+    --output="$RUN/logs/tap-%j.out" --error="$RUN/logs/tap-%j.err" \
+    "$REPO/scripts/lsst_dp2/rusty_resume_download.slurm" "$RUN" tap 300
+)
+```
+
+The pilot schedules only 300 outstanding product tasks, not 300 patches. Its
+successful FITS count toward the real run. Compare the `Download metrics`
+line (FITS/hour, MiB/s, and stage timings) with a similarly sized pilot using
+`sia 300` and the same workers and request rate. Keep only one writer on this
+run directory. For longer jobs use a longer Slurm wall time and omit the task
+limit. Replace `tap` with `sia` to roll back without any manifest reset or
+file moves. Both use a shared limit on image requests (`DP2_RPM=68` by
+default on Rusty), so TAP discovery does not justify increasing it by itself.

@@ -1,7 +1,7 @@
 """Mirror complete DP2 deep-coadd exposures for catalogued patches.
 
 One SQLite manifest row represents one immutable ``(tract, patch, band)``
-task. Downloads use SIA for exact product discovery and the DataLink ``#this``
+task. Downloads use SIA or batched TAP for discovery and the DataLink ``#this``
 record for the complete image, variance, integer mask, PSF, and provenance.
 Completed files are checksummed and retries resume without re-downloading them.
 """
@@ -15,10 +15,12 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import numpy as np
 from astropy.io import fits
@@ -34,6 +36,8 @@ from scripts.lsst_dp2.common import (
 )
 
 DEFAULT_SIA_URL = "https://data.lsst.cloud/api/sia/dp2/query"
+DEFAULT_TAP_URL = "https://data.lsst.cloud/api/tap"
+TAP_MAX_RECORDS = 10000
 MANIFEST_SCHEMA_VERSION = 2
 _THREAD_LOCAL = threading.local()
 
@@ -71,6 +75,17 @@ class Task:
     dec: float
     output_path: str
     attempts: int
+
+    @property
+    def key(self) -> tuple[int, int, str]:
+        return self.tract, self.patch, self.band
+
+
+@dataclass(frozen=True)
+class Product:
+    datalink_url: str
+    dataset_id: str
+    resolution: float | None
 
 
 def utcnow() -> str:
@@ -388,36 +403,106 @@ def _optional_float(row, name: str) -> float | None:
     return value if np.isfinite(value) else None
 
 
+def _product(row) -> Product:
+    return Product(
+        str(row["access_url"]).strip(),
+        str(row["obs_publisher_did"]).strip(),
+        _optional_float(row, "s_resolution"),
+    )
+
+
+def tap_products(tasks: list[Task], service, tracts_per_query: int) -> dict:
+    """Resolve current tasks in bounded batches; never infer absence from TAP."""
+    needed = {task.key for task in tasks}
+    patches = defaultdict(set)
+    for tract, patch, _ in needed:
+        patches[tract].add(patch)
+    tracts = sorted(patches)
+    products = {}
+    seen = set()
+    endpoint = urlsplit(service.baseurl)
+    for offset in range(0, len(tracts), tracts_per_query):
+        batch = tracts[offset:offset + tracts_per_query]
+        clauses = [
+            f"(lsst_tract = {tract} AND lsst_patch IN "
+            f"({','.join(map(str, sorted(patches[tract])))}))"
+            for tract in batch
+        ]
+        query = """
+            SELECT lsst_tract, lsst_patch, lsst_band, obs_publisher_did,
+                   access_url, s_resolution
+            FROM ivoa.ObsCore
+            WHERE obs_collection = 'LSST.DP2' AND calib_level = 3
+              AND dataproduct_type = 'image' AND instrument_name = 'LSSTCam'
+              AND dataproduct_subtype = 'lsst.deep_coadd'
+              AND (
+        """ + " OR ".join(clauses) + ")"
+        result = service.run_async(query, maxrec=TAP_MAX_RECORDS, timeout=180)
+        if result.status[0] != "OK" or len(result) >= TAP_MAX_RECORDS:
+            raise RuntimeError("ObsTAP returned incomplete results; use smaller batches or SIA")
+        for row in result.to_table():
+            key = int(row["lsst_tract"]), int(row["lsst_patch"]), str(row["lsst_band"]).strip()
+            if key not in needed:
+                continue
+            if key in seen:
+                products.pop(key, None)
+                continue
+            seen.add(key)
+            product = _product(row)
+            url = urlsplit(product.datalink_url)
+            if (
+                url.scheme == "https"
+                and url.netloc == endpoint.netloc
+                and url.path.rstrip("/") == "/api/datalink/links"
+                and url.query
+                and product.dataset_id.startswith("ivo://")
+            ):
+                products[key] = product
+        print(
+            f"TAP discovery: {min(offset + tracts_per_query, len(tracts))}/{len(tracts)} "
+            f"tracts, {len(products)}/{len(needed)} exact products",
+            flush=True,
+        )
+    return products
+
+
 def download_one(
     task: Task,
     token: str,
     sia_url: str,
     rate_limiter: RequestRateLimiter,
+    product: Product | None = None,
 ) -> dict:
     from pyvo.dal.adhoc import DatalinkResults
 
     sia, session = _clients(token, sia_url)
+    discovery = "tap" if product is not None else "sia"
+    sia_seconds = 0.0
+    if product is None:
+        rate_limiter.wait()
+        start = time.monotonic()
+        results = sia.search(
+            pos=(task.ra, task.dec, 0.3),
+            calib_level=3,
+            dpsubtype="lsst.deep_coadd",
+            band=EFFECTIVE_WAVELENGTH_M[task.band],
+        )
+        table = results.to_table()
+        index = select_sia_record(table, task.tract, task.patch, task.band)
+        product = _product(table[index])
+        sia_seconds = time.monotonic() - start
     rate_limiter.wait()
-    results = sia.search(
-        pos=(task.ra, task.dec, 0.3),
-        calib_level=3,
-        dpsubtype="lsst.deep_coadd",
-        band=EFFECTIVE_WAVELENGTH_M[task.band],
-    )
-    table = results.to_table()
-    index = select_sia_record(table, task.tract, task.patch, task.band)
-    row = table[index]
-    datalink_url = str(row["access_url"])
-    dataset_id = str(row["obs_publisher_did"])
-    rate_limiter.wait()
-    dl_result = DatalinkResults.from_result_url(datalink_url, session=session)
+    start = time.monotonic()
+    dl_result = DatalinkResults.from_result_url(product.datalink_url, session=session)
     access_url = select_full_product_url(dl_result)
+    datalink_seconds = time.monotonic() - start
 
     output = Path(task.output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_suffix(output.suffix + ".part")
     try:
         rate_limiter.wait()
+        start = time.monotonic()
         with session.get(access_url, stream=True, timeout=(30, 600)) as response:
             response.raise_for_status()
             response.raw.decode_content = True
@@ -425,6 +510,7 @@ def download_one(
                 shutil.copyfileobj(response.raw, handle, length=8 << 20)
                 handle.flush()
                 os.fsync(handle.fileno())
+        transfer_seconds = time.monotonic() - start
         planes = validate_maskedimage(str(partial))
         digest = sha256_file(partial)
         os.replace(partial, output)
@@ -434,11 +520,15 @@ def download_one(
         "task": task,
         "bytes": output.stat().st_size,
         "sha256": digest,
-        "dataset_id": dataset_id,
-        "datalink_url": datalink_url,
+        "dataset_id": product.dataset_id,
+        "datalink_url": product.datalink_url,
         "access_url": access_url,
-        "s_resolution": _optional_float(row, "s_resolution"),
+        "s_resolution": product.resolution,
         "mask_planes": ",".join(planes),
+        "discovery": discovery,
+        "sia_seconds": sia_seconds,
+        "datalink_seconds": datalink_seconds,
+        "transfer_seconds": transfer_seconds,
     }
 
 
@@ -448,6 +538,7 @@ def download_after_delay(
     sia_url: str,
     retry_base_seconds: float,
     rate_limiter: RequestRateLimiter,
+    product: Product | None = None,
 ) -> dict:
     if task.attempts:
         time.sleep(min(retry_base_seconds * (2**task.attempts), 60.0))
@@ -456,7 +547,7 @@ def download_after_delay(
         f"attempt={task.attempts + 1}",
         flush=True,
     )
-    return download_one(task, token, sia_url, rate_limiter)
+    return download_one(task, token, sia_url, rate_limiter, product)
 
 
 def status_counts(con: sqlite3.Connection) -> dict[str, int]:
@@ -497,13 +588,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--manifest", required=True, help="restartable SQLite manifest")
     parser.add_argument(
-        "--workers", type=int, default=4, help="concurrent SIA downloads"
+        "--workers", type=int, default=4, help="concurrent downloads"
     )
     parser.add_argument(
         "--requests-per-minute",
         type=float,
         default=50.0,
-        help="global request-start limit across all workers (default: 50)",
+        help="shared SIA/DataLink/FITS start limit, excluding TAP (default: 50)",
     )
     parser.add_argument(
         "--max-attempts",
@@ -519,6 +610,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--sia-url", default=DEFAULT_SIA_URL, help="Rubin DP2 SIA endpoint"
+    )
+    parser.add_argument(
+        "--discovery", choices=("sia", "tap"), default="sia",
+        help="use SIA per product (default), or batch discovery with ObsTAP",
+    )
+    parser.add_argument("--tap-url", default=DEFAULT_TAP_URL, help="Rubin TAP endpoint")
+    parser.add_argument(
+        "--tap-tracts-per-query", type=int, default=8, choices=range(1, 13),
+        help="maximum number of tracts per batch (default: 8)",
     )
     parser.add_argument(
         "--token-env",
@@ -588,13 +688,40 @@ def main(argv: list[str] | None = None) -> int:
         tasks = tasks[: args.task_limit]
     print(
         f"Manifest has {initialized} tasks; {len(tasks)} scheduled; "
-        f"request_limit={args.requests_per_minute:g}/min",
+        f"request_limit={args.requests_per_minute:g}/min; discovery={args.discovery}",
         flush=True,
     )
+
+    start = time.monotonic()
+    products = {}
+    if args.discovery == "tap" and tasks:
+        try:
+            import pyvo
+            import requests
+
+            with requests.Session() as session:
+                session.headers["Authorization"] = f"Bearer {token}"
+                service = pyvo.dal.TAPService(args.tap_url, session=session)
+                products = tap_products(tasks, service, args.tap_tracts_per_query)
+            if not products:
+                raise RuntimeError("ObsTAP matched no products; verify endpoint or resume with SIA")
+        except Exception as exc:  # noqa: BLE001
+            con.close()
+            print(f"ERROR: TAP discovery stopped before downloads: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"TAP discovery complete in {time.monotonic() - start:.1f}s; "
+            f"SIA fallback for {len(tasks) - len(products)} tasks",
+            flush=True,
+        )
 
     failed = 0
     unavailable = 0
     processed = 0
+    downloaded = 0
+    downloaded_bytes = 0
+    phase_seconds: dict[str, float] = defaultdict(float)
+    discovery_counts: dict[str, int] = defaultdict(int)
     rate_limiter = RequestRateLimiter(args.requests_per_minute)
 
     def submit(pool: ThreadPoolExecutor, task: Task) -> Future:
@@ -611,6 +738,7 @@ def main(argv: list[str] | None = None) -> int:
             args.sia_url,
             args.retry_base_seconds,
             rate_limiter,
+            products.get(task.key),
         )
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -643,9 +771,15 @@ def main(argv: list[str] | None = None) -> int:
                         ),
                     )
                     size_mib = result["bytes"] / (1024 * 1024)
+                    downloaded += 1
+                    downloaded_bytes += result["bytes"]
+                    discovery_counts[result["discovery"]] += 1
+                    for phase in ("sia", "datalink", "transfer"):
+                        phase_seconds[phase] += result[f"{phase}_seconds"]
                     print(
                         f"DONE [{processed}/{len(tasks)}] tract={task.tract} "
-                        f"patch={task.patch} band={task.band} size={size_mib:.1f} MiB",
+                        f"patch={task.patch} band={task.band} size={size_mib:.1f} MiB "
+                        f"discovery={result['discovery']}",
                         flush=True,
                     )
                 except ProductUnavailableError as exc:
@@ -691,6 +825,25 @@ def main(argv: list[str] | None = None) -> int:
         f"incomplete={incomplete}",
         flush=True,
     )
+    if downloaded:
+        elapsed = max(time.monotonic() - start, 1e-6)
+        means = ", ".join(
+            f"{phase}={phase_seconds[phase] / count:.3f}s"
+            for phase, count in (
+                ("sia", discovery_counts["sia"]),
+                ("datalink", downloaded),
+                ("transfer", downloaded),
+            )
+            if count
+        )
+        print(
+            f"Download metrics: FITS={downloaded} (TAP={discovery_counts['tap']}, "
+            f"SIA={discovery_counts['sia']}); {elapsed:.1f}s wall including TAP; "
+            f"{downloaded * 3600 / elapsed:.0f} FITS/h; "
+            f"{downloaded_bytes / (1024**2 * elapsed):.2f} MiB/s; "
+            f"mean successful stage times excluding rate waits: {means}",
+            flush=True,
+        )
     con.close()
     if args.task_limit is not None and incomplete:
         print(
