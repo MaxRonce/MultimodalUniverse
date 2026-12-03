@@ -88,6 +88,8 @@ The Multimodal Universe currently contains data from the following surveys/modal
 | 2MASS PSC              | Tabular             | Galaxies, Stars      | 471M          |
 | AllWISE Source Catalog | Tabular             | Galaxies, Stars      | 747M          |
 
+The [GALAH DR4 HATS build for MMU v1.6](./scripts/galah_dr4/README.md) is available for local preparation.
+
 We are accepting new datasets! Check out our [contribution guidelines](./CONTRIBUTING.md) for more details.
 
 ## Data License
