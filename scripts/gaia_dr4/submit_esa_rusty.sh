@@ -32,8 +32,8 @@ fi
     'numpy>=1.26,<3' 'pyarrow>=24,<25' 'filelock>=3.25,<4' 'urllib3>=2.2,<3'
 "$GAIA_DR4_PYTHON" -m scripts.gaia_dr4.esa --help >/dev/null
 
-job=$(sbatch --parsable --partition=gen --job-name=gaia-esa-fast \
-    --array='0-31%4' --time=2-00:00:00 --cpus-per-task=1 --mem=24G \
+job=$(sbatch --parsable --partition=genx --job-name=gaia-esa-fast \
+    --array='0-31%4' --time=12:00:00 --cpus-per-task=1 --mem=24G \
     --output="$GAIA_DR4_ROOT/logs/%x-%A_%a.log" \
     scripts/gaia_dr4/slurm_rusty.sh esa-prepare full --shards 32 --workers 8)
 job=${job%%;*}

@@ -32,7 +32,7 @@ Vérifier le quota du projet Polymathic en plus de l’espace du système de fic
 
 Le chemin ESA lit les Parquet officiels par requêtes HTTP Range. Il récupère les cinq champs XP et les trois champs astrométriques utiles, joint les positions aux coefficients par région HEALPix et écrit les lots prêts pour HATS. Sur deux fichiers sondés, ces champs représentent environ **1,6 To sur tout le ciel** par extrapolation des tailles de colonnes compressées. Le débit réel dépend du nombre de requêtes et de la concurrence. Le pilote affiche les octets lus et le débit de préparation. [XP ESA](https://cdn.gea.esac.esa.int/?prefix=Gaia/gdr4/Spectroscopy/XpContinuousMeanSpectrum/) · [Astrométrie ESA](https://cdn.gea.esac.esa.int/?prefix=Gaia/gdr4/All-source/AllSourceAstrometry/)
 
-Pour lancer la préparation tout ciel dans un dossier temporaire dédié, exécuter ce bloc sur Rusty. Le script crée son propre environnement via `uv`, avec `get-pip.py` comme solution de repli, puis soumet un tableau de 32 lots. Quatre tâches tournent au maximum, avec huit lectures concurrentes par tâche. Le chemin du dossier et le numéro du job s’affichent à la soumission. [Environnements uv](https://docs.astral.sh/uv/pip/environments/) · [Installation pip](https://pip.pypa.io/en/stable/installation/)
+Pour lancer la préparation tout ciel dans un dossier temporaire dédié, exécuter ce bloc sur Rusty. Le script crée son propre environnement via `uv`, avec `get-pip.py` comme solution de repli. Il soumet 32 lots sur la partition partagée `genx`, avec quatre tâches simultanées au maximum et huit lectures par tâche. Le chemin du dossier et le numéro du job s’affichent à la soumission. [Partitions Rusty](https://sciware.flatironinstitute.org/40_SummerIntro/cluster.html) · [Environnements uv](https://docs.astral.sh/uv/pip/environments/) · [Installation pip](https://pip.pypa.io/en/stable/installation/)
 
 ```bash
 cd "$HOME/MultimodalUniverse-gaia-dr4"
@@ -53,7 +53,7 @@ test -x "$GAIA_DR4_PYTHON" || uv venv --python "$(command -v python3.11)" "$GAIA
 uv pip install --python "$GAIA_DR4_PYTHON" -r hats-requirements.txt 'lsdb>=0.9,<0.10'
 mkdir -p "$GAIA_DR4_ROOT/logs"
 
-ESA_PILOT=$(sbatch --parsable --partition=gen --job-name=gaia-esa-pilot \
+ESA_PILOT=$(sbatch --parsable --partition=genx --job-name=gaia-esa-pilot \
   --time=02:00:00 --cpus-per-task=1 --mem=8G \
   --output="$GAIA_DR4_ROOT/logs/%x-%j.log" \
   --wrap='bash scripts/gaia_dr4/slurm_rusty.sh esa-prepare pilot && bash scripts/gaia_dr4/slurm_rusty.sh esa-build pilot --debug')
@@ -64,8 +64,8 @@ Le pilote publie `hats/esa/gaia_dr4_xp_pilot/` sous la racine Gaia. Après valid
 
 ```bash
 runner=scripts/gaia_dr4/slurm_rusty.sh
-ESA_PREP=$(sbatch --parsable --partition=gen --job-name=gaia-esa-prep \
-  --array='0-31%2' --time=1-00:00:00 --cpus-per-task=1 --mem=12G \
+ESA_PREP=$(sbatch --parsable --partition=genx --job-name=gaia-esa-prep \
+  --array='0-31%2' --time=12:00:00 --cpus-per-task=1 --mem=12G \
   --output="$GAIA_DR4_ROOT/logs/%x-%A_%a.log" \
   "$runner" esa-prepare full --shards 32 --workers 4) &&
 ESA_HATS=$(sbatch --parsable --partition=gen --job-name=gaia-esa-hats \
