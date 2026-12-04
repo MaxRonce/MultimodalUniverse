@@ -15,12 +15,29 @@ def test_esa_regions_resume_and_feed_the_hats_audit(tmp_path, monkeypatch):
     seen = []
     second_pixel = 1 << (59 - 2 * 2)
     position_tables = [
-        pa.table({"source_id": [2, 1], "ra": [40.0, 20.0], "dec": [0.0, 1.0]}),
-        pa.table({"source_id": [second_pixel], "ra": [60.0], "dec": [2.0]}),
+        pa.table({
+            "source_id": [2, 1], "ra": [40.0, 20.0], "dec": [0.0, 1.0], "parallax": [-0.5, None]
+        }),
+        pa.table({"source_id": [second_pixel], "ra": [60.0], "dec": [2.0], "parallax": [1.5]}),
+    ]
+    photometry_tables = [
+        pa.table({
+            "source_id": [3, 2],
+            "phot_g_mean_flux": [5.0, 4.0],
+            "phot_bp_mean_flux": [6.0, None],
+            "phot_rp_mean_flux": [7.0, 8.0],
+        }),
+        pa.table({
+            "source_id": [second_pixel],
+            "phot_g_mean_flux": [9.0],
+            "phot_bp_mean_flux": [10.0],
+            "phot_rp_mean_flux": [11.0],
+        }),
     ]
     for product, tables in (
         ("positions", position_tables),
         ("xp", [xp([1, 2]), xp([second_pixel])]),
+        ("photometry", photometry_tables),
     ):
         base = f"{esa.CDN}{esa.PRODUCTS[product]}/"
         sizes, checksums = [], []
@@ -66,3 +83,25 @@ def test_esa_regions_resume_and_feed_the_hats_audit(tmp_path, monkeypatch):
     row = pq.ParquetFile(source).read().to_pylist()[0]
     assert (row["source_id"], row["ra"], row["dec"]) == (1, 20.0, 1.0)
     assert row["bp_coefficients"] == xp([1])["bp_coefficients"].to_pylist()[0]
+
+    esa.prepare(tmp_path, "full", 1, 1, 0, None, aion_scalars=True)
+    assert all(esa.PRODUCTS["xp"] not in url for url in seen[requests:])
+    requests = len(seen)
+    esa.prepare(tmp_path, "full", 1, 1, 0, None, aion_scalars=True)
+    assert len(seen) == requests
+
+    enriched = run.with_name("full-aion")
+    result = build.audit(enriched, "full", False, 3, 4, 100)
+    assert result["rows"] == 3
+    assert result["missing_positions"] == 0
+    assert result["scalar_unmatched_ids"] == {"positions": 0, "photometry": 1}
+    assert result["scalar_nulls"] == dict(zip(build.AION_SCALAR_SCHEMA.names, (1, 1, 2, 1)))
+    for path in (run / "prepared").rglob("*.parquet"):
+        original = pq.ParquetFile(path).read()
+        updated = pq.ParquetFile(enriched / path.relative_to(run)).read()
+        assert original.equals(updated.select(original.column_names), check_metadata=True)
+    joined = pq.ParquetFile(enriched / source.relative_to(run)).read().to_pylist()
+    assert joined[0]["phot_g_mean_flux"] is None
+    assert joined[1]["parallax"] == -0.5
+    assert joined[1]["phot_g_mean_flux"] == 4.0
+    assert joined[1]["phot_rp_mean_flux"] == 8.0

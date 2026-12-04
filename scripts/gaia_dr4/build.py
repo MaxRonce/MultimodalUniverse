@@ -66,6 +66,15 @@ XP_SCHEMA = pa.schema(
     ]
 )
 XP_INPUT_COLUMNS = ["source_id", *XP_SCHEMA.names[3:]]
+AION_SCALAR_SCHEMA = pa.schema(
+    [
+        pa.field("parallax", pa.float64(), metadata={"unit": "mas"}),
+        *[
+            pa.field(f"phot_{band}_mean_flux", pa.float64(), metadata={"unit": "electron/s"})
+            for band in ("g", "bp", "rp")
+        ],
+    ]
+)
 
 
 class ArchiveInfo(NamedTuple):
@@ -154,6 +163,13 @@ def atomic_json(path, payload):
 
 def read_report(directory):
     return json.loads((directory / "provenance.json").read_text(encoding="utf-8"))
+
+
+def esa_region_input(plan, region):
+    identity = {"region": region, "manifests": plan["manifests"], "max_rows": plan["max_rows"]}
+    if "xp_plan_sha256" in plan:
+        identity["xp_plan_sha256"] = plan["xp_plan_sha256"]
+    return identity
 
 
 def publish_shards(target, identity, build):
@@ -327,8 +343,7 @@ def audit(run, mode, allow_missing, expected_rows, highest_order, pixel_threshol
     reports = {part: read_report(source / part) for part in parts}
     if plan is not None:
         for part, report in reports.items():
-            inputs = {"region": part, "manifests": plan["manifests"], "max_rows": plan["max_rows"]}
-            if report["input"] != inputs:
+            if report["input"] != esa_region_input(plan, part):
                 raise ValueError(f"Prepared ESA region has different inputs: {part}")
     else:
         if any(
@@ -400,10 +415,17 @@ def audit(run, mode, allow_missing, expected_rows, highest_order, pixel_threshol
         result.update(
             esa_plan=plan, http_bytes=sum(report["http_bytes"] for report in reports.values())
         )
+        if "aion_scalar_columns" in plan:
+            result["aion_scalar_columns"] = plan["aion_scalar_columns"]
+            for key in ("scalar_nulls", "scalar_unmatched_ids"):
+                counts = Counter()
+                for report in reports.values():
+                    counts.update(report[key])
+                result[key] = dict(counts)
     return result
 
 
-def verify_sample(collection, source, expected_rows):
+def verify_sample(collection, source, expected_rows, columns):
     import hats
     import lsdb
     import pandas as pd
@@ -421,7 +443,7 @@ def verify_sample(collection, source, expected_rows):
         original = next(pq.ParquetFile(shard).iter_batches(batch_size=1)).to_pylist()[0]
         result = lsdb.open_catalog(
             collection,
-            columns=XP_SCHEMA.names,
+            columns=columns,
             search_filter=lsdb.ConeSearch(
                 ra=original["ra"], dec=original["dec"], radius_arcsec=1
             ),
@@ -432,14 +454,16 @@ def verify_sample(collection, source, expected_rows):
                 f"LSDB could not retrieve {original['source_id']} exactly once"
             )
         output = matched.iloc[0]
-        for key in XP_SCHEMA.names:
+        for key in columns:
             measured, expected = output[key], original[key]
             if expected is None:
-                unchanged = measured is None or measured is pd.NA
+                unchanged = pd.api.types.is_scalar(measured) and pd.isna(measured)
             elif key.endswith("_coefficients"):
                 unchanged = np.array_equal(
                     np.asarray(measured, dtype=np.float64), expected, equal_nan=True
                 )
+            elif isinstance(expected, float) and np.isnan(expected):
+                unchanged = pd.isna(measured)
             else:
                 unchanged = measured is not pd.NA and measured == expected
             if not unchanged:
@@ -490,7 +514,9 @@ def ingest(args):
             write_hats_from_parquet_dir(source, client=client, **options)
     else:
         write_hats_from_parquet_dir(source, **options)
-    verify_sample(collection, source, report["rows"])
+    verify_sample(
+        collection, source, report["rows"], [*XP_SCHEMA.names, *report.get("aion_scalar_columns", [])]
+    )
     atomic_json(
         collection / "gaia-dr4-xp-build.json",
         {

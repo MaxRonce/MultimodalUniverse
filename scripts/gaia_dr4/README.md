@@ -77,6 +77,19 @@ printf 'Préparation %s\nHATS %s\n' "$ESA_PREP" "$ESA_HATS"
 
 Les inventaires officiels de tailles et de MD5 sont conservés dans `manifests/esa/`. Les rapports enregistrent les SHA-256 de ces inventaires, le nombre de régions et les octets effectivement lus. Les MD5 des fichiers complets restent ceux publiés par l’ESA, puisque seules certaines colonnes traversent le réseau. Les régions terminées dans `work/esa/full/prepared/` sont réutilisées lors d’une relance. Relancer les indices Slurm en échec avec le même `--shards 32`. Si une dépendance a échoué, resoumettre le build une fois toutes les régions prêtes. Le catalogue est publié dans `hats/esa/gaia_dr4_xp/`.
 
+### Ajouter les quatre scalaires Gaia utilisés par AION-1
+
+Le script réutilise la préparation ESA complète d’un run existant et son environnement Python. Il lit `source_id` avec `parallax` dans `AllSourceAstrometry` et les trois flux moyens dans `AllSourcePhotometry`. La jointure gauche par `source_id` garde toutes les sources XP, avec les valeurs manquantes de Gaia et les identifiants sans correspondance comptés séparément dans le rapport. La parallaxe est en mas et les flux en électrons par seconde. [Entrées AION-1](https://github.com/PolymathicAI/AION) · [Astrométrie ESA](https://gea.esac.esa.int/archive/documentation/GDR4/Gaia_archive/chap_datamodel/sec_dm_all--source_catalogues/ssec_dm_all_source_astrometry.html) · [Photométrie ESA](https://gea.esac.esa.int/archive/documentation/GDR4/Gaia_archive/chap_datamodel/sec_dm_all--source_catalogues/ssec_dm_all_source_photometry.html)
+
+```bash
+cd "$HOME/MultimodalUniverse-gaia-dr4"
+git pull --ff-only
+module load python/3.11
+bash scripts/gaia_dr4/submit_aion_rusty.sh "$ESA_RUN" "$MMU_ROOT"
+```
+
+`ESA_RUN` est le dossier `esa-tmp.*` qui contient `work/esa/full/prepared/`. `MMU_ROOT` est le répertoire de la version MMU. Le script soumet la jointure avec 32 lectures ESA simultanées au maximum, puis le build HATS avec marge de 10″. Après validation, il publie atomiquement `Gaia_dr4_aion` à côté de `Gaia_dr4`. Prévoir de la place sur Ceph pour `work/esa/full-aion/prepared`, le catalogue enrichi et le scratch HATS. Les fichiers `aion-join.job.id` et `aion-build.job.id` se trouvent dans `ESA_RUN`, avec les logs dans `logs/`. En cas d’échec, relancer la même commande une fois les anciens jobs terminés. La jointure réutilise les régions validées et le build reprend le checkpoint HATS disponible. Le rapport final `gaia-dr4-xp-build.json` inclut les comptes `rows`, `missing_positions`, `scalar_nulls` et `scalar_unmatched_ids`.
+
 ## 2. Repartir des archives déjà téléchargées
 
 Le build lit les dix archives `XpContinuousMeanSpectrum-part01.tar` à `XpContinuousMeanSpectrum-part10.tar` et `AllSourceAstrometry.tar` sous `$GAIA_DR4_ROOT/raw/dza/`. Si les onze archives sont déjà présentes, ce bloc contrôle leur présence, crée les reçus de validation qui manquent et soumet le build tout ciel sans retélécharger les TAR. Il réutilise l’index de positions et les préparations déjà terminées.

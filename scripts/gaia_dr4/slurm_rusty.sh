@@ -5,7 +5,7 @@ set -euo pipefail
 cd -- "${GAIA_DR4_REPO:-${SLURM_SUBMIT_DIR:-$PWD}}"
 export GAIA_DR4_ROOT=${GAIA_DR4_ROOT:-/mnt/ceph/users/polymathic/external_data/astro/Gaia_DR4}
 python=${GAIA_DR4_PYTHON:-$GAIA_DR4_ROOT/.venv/bin/python}
-stage=${1:?Specify download, coordinates, prepare, build, esa-prepare, or esa-build}
+stage=${1:?Specify a Gaia DR4 stage}
 selection=${2:-}
 
 if [[ "$selection" == array || "$selection" == array-full ]]; then
@@ -39,6 +39,37 @@ case "$stage" in
         case "$selection" in pilot|full) ;; *) echo 'Specify pilot or full' >&2; exit 2 ;; esac
         shift 2
         exec "$python" -m scripts.gaia_dr4.esa --root "$GAIA_DR4_ROOT" --mode "$selection" "$@"
+        ;;
+    esa-publish-aion)
+        mmu_root=${2:?Specify the MMU dataset root}
+        name=Gaia_dr4_aion
+        output="$GAIA_DR4_ROOT/mmu-hats-aion"
+        collection="$output/$name"
+        final="$mmu_root/$name"
+        mkdir -p -- "$output"
+        if [[ -e "$final" || -L "$final" ]]; then
+            printf 'Output already exists: %s\n' "$final" >&2
+            exit 1
+        fi
+        if [[ $(stat -c %d -- "$output") != "$(stat -c %d -- "$mmu_root")" ]]; then
+            echo 'The staging and MMU directories must be on the same filesystem' >&2
+            exit 1
+        fi
+        if [[ ! -s "$collection/gaia-dr4-xp-build.json" ]]; then
+            resume=()
+            if [[ -f "$output/_hats_ingest_scratch/hats_import_$name/.mmu_hats_owned.json" ]]; then
+                resume=(--resume)
+            fi
+            bash scripts/gaia_dr4/slurm_rusty.sh esa-build full \
+                --run "$GAIA_DR4_ROOT/work/esa/full-aion" \
+                --output "$output" --catalog-name "$name" "${resume[@]}"
+        fi
+        mv -nT -- "$collection" "$final"
+        if [[ -e "$collection" || ! -s "$final/gaia-dr4-xp-build.json" ]]; then
+            printf 'Publication failed: %s\n' "$final" >&2
+            exit 1
+        fi
+        printf 'Published: %s\n' "$final"
         ;;
     build|esa-build)
         case "$selection" in pilot|full) ;; *) echo 'Specify pilot or full' >&2; exit 2 ;; esac
