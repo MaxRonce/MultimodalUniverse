@@ -98,3 +98,50 @@ def test_audit_rejects_duplicate_xp_ids(tmp_path):
     build.prepare(tmp_path, tmp_path / "work", "pilot", None)
     with pytest.raises(ValueError, match="Duplicate XP source_id"):
         build.audit(tmp_path / "work", "pilot", False, 2, 4, 100)
+
+
+def test_quality_publication_keeps_previous_catalog_and_recovers_on_error(tmp_path, monkeypatch):
+    root = tmp_path / "run"
+    mmu = tmp_path / "mmu"
+    name = "Gaia_dr4_aion"
+    final = mmu / name
+    backup = root / "mmu-backups" / name
+    staged = root / "mmu-hats-aion-quality" / name
+    plan = root / "work/esa/full-aion/esa-plan.json"
+    plan.parent.mkdir(parents=True)
+    aion_plan = {"mode": "full", "aion_scalar_columns": build.AION_SCALAR_SCHEMA.names}
+    build.atomic_json(plan, aion_plan)
+    baseline = {
+        "rows": 3,
+        "missing_positions": 0,
+        "esa_plan": aion_plan,
+        "aion_scalar_columns": build.AION_SCALAR_SCHEMA.names,
+        "scalar_nulls": dict.fromkeys(build.AION_SCALAR_SCHEMA.names, 1),
+    }
+    updated = {
+        **baseline,
+        "esa_plan": {"aion_plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest()},
+        "aion_scalar_columns": [*baseline["aion_scalar_columns"], *build.AION_QUALITY_COLUMNS],
+        "scalar_nulls": {**baseline["scalar_nulls"], **dict.fromkeys(build.AION_QUALITY_COLUMNS, 0)},
+    }
+    for location, report in ((final, baseline), (staged, updated)):
+        location.mkdir(parents=True)
+        build.atomic_json(location / "gaia-dr4-xp-build.json", report)
+
+    assert build.publish_quality(root, mmu, check_only=True, expected_rows=3) == "pending"
+    rename = type(staged).rename
+
+    def fail_publication(path, target):
+        if path == staged:
+            raise OSError("simulated publication failure")
+        return rename(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(staged), "rename", fail_publication)
+        with pytest.raises(OSError, match="simulated publication failure"):
+            build.publish_quality(root, mmu, expected_rows=3)
+    assert final.is_dir() and staged.is_dir() and not backup.exists()
+
+    assert build.publish_quality(root, mmu, expected_rows=3) == "published"
+    assert final.is_dir() and backup.is_dir() and not staged.exists()
+    assert build.publish_quality(root, mmu, check_only=True, expected_rows=3) == "published"

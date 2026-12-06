@@ -40,14 +40,24 @@ case "$stage" in
         shift 2
         exec "$python" -m scripts.gaia_dr4.esa --root "$GAIA_DR4_ROOT" --mode "$selection" "$@"
         ;;
-    esa-publish-aion)
+    esa-publish-aion|esa-publish-aion-quality)
         mmu_root=${2:?Specify the MMU dataset root}
         name=Gaia_dr4_aion
+        work="$GAIA_DR4_ROOT/work/esa/full-aion"
         output="$GAIA_DR4_ROOT/mmu-hats-aion"
+        if [[ "$stage" == esa-publish-aion-quality ]]; then
+            work+=-quality
+            output+=-quality
+            status=$("${build[@]}" publish-quality --mmu-root "$mmu_root" --check)
+            if [[ "$status" == published ]]; then
+                printf 'Already published: %s/%s\n' "$mmu_root" "$name"
+                exit 0
+            fi
+        fi
         collection="$output/$name"
         final="$mmu_root/$name"
         mkdir -p -- "$output"
-        if [[ -e "$final" || -L "$final" ]]; then
+        if [[ "$stage" == esa-publish-aion && ( -e "$final" || -L "$final" ) ]]; then
             printf 'Output already exists: %s\n' "$final" >&2
             exit 1
         fi
@@ -61,8 +71,13 @@ case "$stage" in
                 resume=(--resume)
             fi
             bash scripts/gaia_dr4/slurm_rusty.sh esa-build full \
-                --run "$GAIA_DR4_ROOT/work/esa/full-aion" \
+                --run "$work" \
                 --output "$output" --catalog-name "$name" "${resume[@]}"
+        fi
+        if [[ "$stage" == esa-publish-aion-quality ]]; then
+            "${build[@]}" publish-quality --mmu-root "$mmu_root"
+            printf 'Published: %s\nPrevious catalog: %s/mmu-backups/%s\n' "$final" "$GAIA_DR4_ROOT" "$name"
+            exit 0
         fi
         mv -nT -- "$collection" "$final"
         if [[ -e "$collection" || ! -s "$final/gaia-dr4-xp-build.json" ]]; then

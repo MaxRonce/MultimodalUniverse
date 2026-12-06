@@ -38,11 +38,19 @@ def test_esa_regions_resume_and_feed_the_hats_audit(tmp_path, monkeypatch):
         ("positions", position_tables),
         ("xp", [xp([1, 2]), xp([second_pixel])]),
         ("photometry", photometry_tables),
+        ("xp_summary", [pa.table({"source_id": [2]}), pa.table({"source_id": [second_pixel]})]),
     ):
         base = f"{esa.CDN}{esa.PRODUCTS[product]}/"
         sizes, checksums = [], []
         for region, table in zip(("000", "001"), tables, strict=True):
             name = f"data/region={region}/sector_001/chunk.parquet"
+            for field in build.AION_QUALITY_FIELDS.get(product, []):
+                # The ESA Parquet physical schema uses int32 for the small integers.
+                if pa.types.is_integer(field.type):
+                    values = pa.array([4] * table.num_rows, type=pa.int32())
+                else:
+                    values = pa.array([0.125] * table.num_rows, type=field.type)
+                table = table.append_column(field.name, values)
             stream = io.BytesIO()
             pq.write_table(table, stream)
             data = stream.getvalue()
@@ -105,3 +113,25 @@ def test_esa_regions_resume_and_feed_the_hats_audit(tmp_path, monkeypatch):
     assert joined[1]["parallax"] == -0.5
     assert joined[1]["phot_g_mean_flux"] == 4.0
     assert joined[1]["phot_rp_mean_flux"] == 8.0
+
+    requests = len(seen)
+    esa.prepare(tmp_path, "full", 1, 1, 0, None, aion_quality=True)
+    assert all(esa.PRODUCTS["xp"] not in url for url in seen[requests:])
+    assert any(esa.PRODUCTS["xp_summary"] in url for url in seen[requests:])
+    quality = run.with_name("full-aion-quality")
+    flags = build.audit(quality, "full", False, 3, 4, 100)
+    assert flags["scalar_unmatched_ids"] == {"positions": 0, "photometry": 1, "xp_summary": 1}
+    for column, nulls in result["scalar_nulls"].items():
+        assert flags["scalar_nulls"][column] == nulls
+    assert flags["scalar_nulls"]["bp_n_measurements"] == 1
+    assert flags["scalar_nulls"]["phot_g_mean_flux_error"] == 1
+
+    for path in (enriched / "prepared").rglob("*.parquet"):
+        original = pq.ParquetFile(path).read()
+        updated = pq.ParquetFile(quality / path.relative_to(enriched)).read()
+        assert original.equals(updated.select(original.column_names), check_metadata=True)
+        assert updated.schema.field("quality_flag").type == pa.uint8()
+        assert updated.schema.field("bp_n_measurements").type == pa.int16()
+    requests = len(seen)
+    esa.prepare(tmp_path, "full", 1, 1, 0, None, aion_quality=True)
+    assert len(seen) == requests

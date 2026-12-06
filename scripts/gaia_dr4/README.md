@@ -90,6 +90,20 @@ bash scripts/gaia_dr4/submit_aion_rusty.sh "$ESA_RUN" "$MMU_ROOT"
 
 `ESA_RUN` est le dossier `esa-tmp.*` qui contient `work/esa/full/prepared/`. `MMU_ROOT` est le répertoire de la version MMU. Le script soumet la jointure avec 32 lectures ESA simultanées au maximum, puis le build HATS avec marge de 10″. Après validation, il publie atomiquement `Gaia_dr4_aion` à côté de `Gaia_dr4`. Prévoir de la place sur Ceph pour `work/esa/full-aion/prepared`, le catalogue enrichi et le scratch HATS. Les fichiers `aion-join.job.id` et `aion-build.job.id` se trouvent dans `ESA_RUN`, avec les logs dans `logs/`. En cas d’échec, relancer la même commande une fois les anciens jobs terminés. La jointure réutilise les régions validées et le build reprend le checkpoint HATS disponible. Le rapport final `gaia-dr4-xp-build.json` inclut les comptes `rows`, `missing_positions`, `scalar_nulls` et `scalar_unmatched_ids`.
 
+### Compléter Gaia_dr4_aion avec les mouvements propres et les mesures de qualité
+
+Depuis le clone sur Rusty, mettre à jour le code, puis lancer la jointure et le build.
+
+```bash
+git pull --ff-only
+module load python/3.11
+bash scripts/gaia_dr4/submit_aion_rusty.sh "$ESA_RUN" "$MMU_ROOT" --quality
+```
+
+Cette étape réutilise les spectres et les quatre scalaires de `work/esa/full-aion/prepared/`. Les seules colonnes lues sur le CDN sont `source_id` et les 16 nouveaux champs définis dans `AION_QUALITY_FIELDS`, issus de `AllSourceAstrometry`, `AllSourcePhotometry` et `XpSummary`. Les champs ajoutés représentent environ 119 Go de valeurs brutes avant compression, hors index, marge et métadonnées. Prévoir sur Ceph de la place pour les lots enrichis, un HATS complet et son espace de travail. [Résumé XP DR4](https://gea.esac.esa.int/archive/documentation/GDR4/Gaia_archive/chap_datamodel/sec_dm_spectroscopy/ssec_dm_xp_summary.html)
+
+Le build vérifie les 1 824 229 813 sources, l’absence d’exclusions de position, les valeurs nulles et la lecture via LSDB avant d’activer le nouveau catalogue au chemin `$MMU_ROOT/Gaia_dr4_aion`. La version précédente est conservée dans `$ESA_RUN/mmu-backups/Gaia_dr4_aion`. Le rapport de build contient l’empreinte du plan de préparation AION, les inventaires utilisés, les colonnes projetées et les compteurs par champ. La même commande reprend les régions terminées et le checkpoint de build disponible après un échec. Suivre `aion-quality-join.job.id` et `aion-quality-build.job.id` dans `ESA_RUN`.
+
 ## 2. Repartir des archives déjà téléchargées
 
 Le build lit les dix archives `XpContinuousMeanSpectrum-part01.tar` à `XpContinuousMeanSpectrum-part10.tar` et `AllSourceAstrometry.tar` sous `$GAIA_DR4_ROOT/raw/dza/`. Si les onze archives sont déjà présentes, ce bloc contrôle leur présence, crée les reçus de validation qui manquent et soumet le build tout ciel sans retélécharger les TAR. Il réutilise l’index de positions et les préparations déjà terminées.

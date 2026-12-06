@@ -1,6 +1,7 @@
 """Project DZA Gaia DR4 archives and build a spatially indexed XP catalog."""
 
 import argparse
+import hashlib
 import json
 import tarfile
 import tempfile
@@ -75,6 +76,35 @@ AION_SCALAR_SCHEMA = pa.schema(
         ],
     ]
 )
+AION_QUALITY_FIELDS = {
+    "positions": [
+        pa.field(name, pa.float64(), metadata={"unit": "mas/yr"})
+        for name in ("pmra", "pmdec")
+    ] + [
+        pa.field(name, pa.float32(), metadata={"unit": unit})
+        for name, unit in (
+            ("ra_error", "mas"),
+            ("dec_error", "mas"),
+            ("parallax_error", "mas"),
+            ("pmra_error", "mas/yr"),
+            ("pmdec_error", "mas/yr"),
+        )
+    ] + [
+        pa.field("astrometric_gof_al", pa.float32()),
+        pa.field("quality_flag", pa.uint8(), metadata={"description": "Gaia DR4 astrometric quality bitmask"}),
+    ],
+    "photometry": [
+        pa.field(f"phot_{band}_mean_flux_error", pa.float32(), metadata={"unit": "electron/s"})
+        for band in ("g", "bp", "rp")
+    ],
+    "xp_summary": [
+        pa.field(f"{band}_n_measurements", pa.int16()) for band in BANDS
+    ] + [
+        pa.field(f"{band}_standard_deviation", pa.float32(), metadata={"unit": "electron/(pix s)"})
+        for band in BANDS
+    ],
+}
+AION_QUALITY_COLUMNS = [field.name for fields in AION_QUALITY_FIELDS.values() for field in fields]
 
 
 class ArchiveInfo(NamedTuple):
@@ -167,8 +197,9 @@ def read_report(directory):
 
 def esa_region_input(plan, region):
     identity = {"region": region, "manifests": plan["manifests"], "max_rows": plan["max_rows"]}
-    if "xp_plan_sha256" in plan:
-        identity["xp_plan_sha256"] = plan["xp_plan_sha256"]
+    for key in ("xp_plan_sha256", "aion_plan_sha256"):
+        if key in plan:
+            identity[key] = plan[key]
     return identity
 
 
@@ -472,6 +503,77 @@ def verify_sample(collection, source, expected_rows, columns):
                 )
 
 
+def verify_scalar_nulls(collection, expected):
+    meta = pq.read_metadata(collection / collection.name / "dataset" / "_metadata")
+    indices = {meta.schema.column(i).path: i for i in range(meta.num_columns)}
+    counts = dict.fromkeys(expected, 0)
+    for i in range(meta.num_row_groups):
+        group = meta.row_group(i)
+        for name in counts:
+            stats = group.column(indices[name]).statistics
+            if stats is None or not stats.has_null_count:
+                raise ValueError(f"Missing HATS null count for {name} in row group {i}")
+            counts[name] += stats.null_count
+    if counts != expected:
+        raise ValueError(f"Published scalar null counts differ from the join reports: {counts}")
+
+
+def publish_quality(root, mmu_root, *, check_only=False, expected_rows=XP_ROWS):
+    name = "Gaia_dr4_aion"
+    final = mmu_root / name
+    backup = root / "mmu-backups" / name
+    staged = root / "mmu-hats-aion-quality" / name
+    parent_data = (root / "work/esa/full-aion/esa-plan.json").read_bytes()
+    parent_plan = json.loads(parent_data)
+    parent_digest = hashlib.sha256(parent_data).hexdigest()
+    quality_columns = [*AION_SCALAR_SCHEMA.names, *AION_QUALITY_COLUMNS]
+
+    def report_at(path):
+        if path.is_symlink():
+            raise ValueError(f"Expected a regular collection directory: {path}")
+        report = json.loads((path / "gaia-dr4-xp-build.json").read_text(encoding="utf-8"))
+        if report["rows"] != expected_rows or report["missing_positions"] != 0:
+            raise ValueError(f"Unexpected source count or exclusions: {path}")
+        return report
+
+    with FileLock(mmu_root / f".{name}.publish.lock", timeout=60):
+        if root.stat().st_dev != mmu_root.stat().st_dev:
+            raise ValueError("The Gaia run and MMU publication must be on the same filesystem")
+        active = final if final.exists() or final.is_symlink() else backup
+        previous = report_at(active)
+        upstream = previous["esa_plan"]
+        if active == final and upstream.get("aion_plan_sha256") == parent_digest:
+            if previous["aion_scalar_columns"] != quality_columns:
+                raise ValueError(f"Existing quality catalog has different columns: {final}")
+            return "published"
+        if upstream != parent_plan or previous.get("aion_scalar_columns") != AION_SCALAR_SCHEMA.names:
+            raise ValueError(f"Expected the original AION catalog from this run: {active}")
+        if active == final and (backup.exists() or backup.is_symlink()):
+            raise FileExistsError(f"Backup location is already occupied: {backup}")
+        if check_only:
+            return "pending"
+
+        candidate = report_at(staged)
+        if (candidate["esa_plan"].get("aion_plan_sha256") != parent_digest
+                or candidate.get("aion_scalar_columns") != quality_columns):
+            raise ValueError(f"Expected a validated quality build from this run: {staged}")
+        for column in AION_SCALAR_SCHEMA.names:
+            if candidate["scalar_nulls"][column] != previous["scalar_nulls"][column]:
+                raise ValueError(f"The original null count changed for {column}")
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        if len({path.stat().st_dev for path in (staged.parent, final.parent, backup.parent)}) != 1:
+            raise ValueError("Staging, publication and backup must be on the same filesystem")
+        if active == final:
+            final.rename(backup)
+        try:
+            staged.rename(final)
+        except BaseException:
+            if not final.exists() and not final.is_symlink():
+                backup.rename(final)
+            raise
+        return "published"
+
+
 def ingest(args):
     from mmu.hats_import import (
         cleanup_hats_ingest_workspace,
@@ -517,6 +619,8 @@ def ingest(args):
     verify_sample(
         collection, source, report["rows"], [*XP_SCHEMA.names, *report.get("aion_scalar_columns", [])]
     )
+    if "scalar_nulls" in report:
+        verify_scalar_nulls(collection, report["scalar_nulls"])
     atomic_json(
         collection / "gaia-dr4-xp-build.json",
         {
@@ -576,6 +680,9 @@ def main(argv=None):
     build.add_argument(
         "--code-revision", help="Git commit recorded in the catalog provenance"
     )
+    publish = stages.add_parser("publish-quality", help="Activate the validated AION quality catalog")
+    publish.add_argument("--mmu-root", required=True, type=Path)
+    publish.add_argument("--check", action="store_true", help="Validate the current publication state")
     args = parser.parse_args(argv)
     if args.stage == "coordinates":
         print(json.dumps(coordinates(args.root), sort_keys=True), flush=True)
@@ -588,6 +695,8 @@ def main(argv=None):
             ),
             flush=True,
         )
+    elif args.stage == "publish-quality":
+        print(publish_quality(args.root, args.mmu_root, check_only=args.check), flush=True)
     else:
         if args.debug and args.scheduler_file:
             parser.error("--debug and --scheduler-file cannot be combined")

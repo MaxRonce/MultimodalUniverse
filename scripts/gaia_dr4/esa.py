@@ -16,11 +16,13 @@ from typing import NamedTuple
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import urllib3
 from filelock import FileLock
 
 from scripts.gaia_dr4.build import (
+    AION_QUALITY_FIELDS,
     AION_SCALAR_SCHEMA,
     BATCH_ROWS,
     INDEX_SHIFT,
@@ -39,8 +41,9 @@ PRODUCTS = {
     "positions": "All-source/AllSourceAstrometry",
     "xp": "Spectroscopy/XpContinuousMeanSpectrum",
     "photometry": "All-source/AllSourcePhotometry",
+    "xp_summary": "Spectroscopy/XpSummary",
 }
-SCALAR_COLUMNS = {"positions": ["parallax"], "photometry": AION_SCALAR_SCHEMA.names[1:]}
+AION_FIELDS = {"positions": [AION_SCALAR_SCHEMA[0]], "photometry": list(AION_SCALAR_SCHEMA)[1:]}
 PARQUET_PATH = re.compile(
     r"data/region=([0-9AB][0-3]{2,6})/sector_[0-9]+/[A-Za-z0-9_]+\.parquet"
 )
@@ -213,14 +216,14 @@ def position_lookup(batches):
     return lookup, len(ids)
 
 
-def scalar_lookup(batches, columns):
+def scalar_lookup(batches, fields):
     table = pa.Table.from_batches(batches)
     ids = table["source_id"].to_numpy()
     order = np.argsort(ids)
     ids = ids[order]
     if not len(ids) or np.any(ids[1:] == ids[:-1]):
         raise ValueError("ESA scalar region has empty or duplicate source IDs")
-    values = [table[column].combine_chunks().take(order) for column in columns]
+    values = [pc.cast(table[field.name], field.type, safe=True).combine_chunks().take(order) for field in fields]
 
     def lookup(source_ids):
         offsets = np.searchsorted(ids, source_ids).clip(max=len(ids) - 1)
@@ -231,10 +234,10 @@ def scalar_lookup(batches, columns):
     return lookup
 
 
-def enrich_region(source, run, region, inventories, xp_plan, plan, http):
+def enrich_region(source, run, region, inventories, upstream_plan, plan, http, fields_by_product):
     original = source / "prepared" / region
     previous = read_report(original)
-    if previous["input"] != esa_region_input(xp_plan, region):
+    if previous["input"] != esa_region_input(upstream_plan, region):
         raise ValueError(f"XP region has different inputs: {original}")
     if previous["rows"] != previous["xp_rows"]:
         raise ValueError(f"XP region has positional exclusions: {original}")
@@ -243,22 +246,24 @@ def enrich_region(source, run, region, inventories, xp_plan, plan, http):
         started = time.perf_counter()
         transfer = Transfer()
         lookups = {}
-        for label, columns in SCALAR_COLUMNS.items():
+        for label, fields in fields_by_product.items():
+            columns = ["source_id", *(field.name for field in fields)]
             batches = remote_batches(
-                http, label, inventories[label][region], ["source_id", *columns], region, transfer
+                http, label, inventories[label][region], columns, region, transfer
             )
             with closing(batches):
-                lookups[label] = scalar_lookup(batches, columns)
+                lookups[label] = scalar_lookup(batches, fields)
 
         rows = 0
-        nulls = dict.fromkeys(AION_SCALAR_SCHEMA.names, 0)
-        unmatched = dict.fromkeys(SCALAR_COLUMNS, 0)
+        additional = [field for fields in fields_by_product.values() for field in fields]
+        nulls = dict.fromkeys([field.name for field in additional], 0)
+        unmatched = dict.fromkeys(fields_by_product, 0)
         for path in sorted(original.glob("data/*/*.parquet")):
             target = stage / path.relative_to(original)
             target.parent.mkdir(parents=True, exist_ok=True)
             with pq.ParquetFile(path) as parquet:
                 original_schema = parquet.schema_arrow
-                schema = pa.schema([*original_schema, *AION_SCALAR_SCHEMA], original_schema.metadata)
+                schema = pa.schema([*original_schema, *additional], original_schema.metadata)
                 with pq.ParquetWriter(
                     target, schema, compression="zstd", compression_level=3
                 ) as writer:
@@ -269,20 +274,23 @@ def enrich_region(source, run, region, inventories, xp_plan, plan, http):
                             values, missing = lookup(ids)
                             unmatched[label] += missing
                             scalars.extend(values)
-                        for array, field in zip(scalars, AION_SCALAR_SCHEMA, strict=True):
+                        for array, field in zip(scalars, additional, strict=True):
                             nulls[field.name] += array.null_count
                         extended = pa.RecordBatch.from_arrays([*batch.columns, *scalars], schema=schema)
                         writer.write_batch(extended)
                         rows += batch.num_rows
         if rows != previous["rows"]:
             raise ValueError(f"Region {region}: enriched {rows:,} rows, expected {previous['rows']:,}")
+        for label, count in previous.get("scalar_unmatched_ids", {}).items():
+            if label in unmatched and unmatched[label] != count:
+                raise ValueError(f"Region {region}: source coverage changed in {PRODUCTS[label]}")
         elapsed = time.perf_counter() - started
         print(f"Region {region}: joined {rows:,} XP rows in {elapsed:.1f} s", flush=True)
         return {
             "rows": rows,
             "xp_rows": previous["xp_rows"],
             "lengths": previous["lengths"],
-            "scalar_nulls": nulls,
+            "scalar_nulls": {**previous.get("scalar_nulls", {}), **nulls},
             "scalar_unmatched_ids": unmatched,
             "http_bytes": transfer.bytes,
             "http_ranges": transfer.requests,
@@ -324,7 +332,7 @@ def prepare_region(run, region, inventories, plan, http):
     return publish_shards(run / "prepared" / region, esa_region_input(plan, region), build)
 
 
-def prepare(root, mode, workers, shards, shard, max_rows, *, aion_scalars=False):
+def prepare(root, mode, workers, shards, shard, max_rows, *, aion_scalars=False, aion_quality=False):
     retries = urllib3.Retry(
         total=5,
         backoff_factor=1,
@@ -337,7 +345,11 @@ def prepare(root, mode, workers, shards, shard, max_rows, *, aion_scalars=False)
         timeout=urllib3.Timeout(connect=10, read=90),
         headers={"User-Agent": "MultimodalUniverse-Gaia-DR4/1.0"},
     ) as http:
-        labels = ("positions", "xp", "photometry") if aion_scalars else ("positions", "xp")
+        labels = ["positions", "xp"]
+        if aion_scalars or aion_quality:
+            labels.append("photometry")
+        if aion_quality:
+            labels.append("xp_summary")
         inventories, documents = load_inventories(root, http, labels)
         regions = sorted(inventories["xp"]) if mode == "full" else ["000"]
         if set(regions) - inventories["positions"].keys():
@@ -350,26 +362,46 @@ def prepare(root, mode, workers, shards, shard, max_rows, *, aion_scalars=False)
             "max_rows": max_rows,
         }
         run = root / "work" / "esa" / mode
-        if aion_scalars:
-            source = run
+        if aion_scalars or aion_quality:
+            if aion_quality:
+                source = run.with_name(f"{mode}-aion")
+                run = run.with_name(f"{mode}-aion-quality")
+                products = AION_QUALITY_FIELDS
+                new_product = "xp_summary"
+                parent_columns = AION_SCALAR_SCHEMA.names
+                parent_digest_key = "aion_plan_sha256"
+            else:
+                source = run
+                run = run.with_name(f"{mode}-aion")
+                products = AION_FIELDS
+                new_product = "photometry"
+                parent_columns = []
+                parent_digest_key = "xp_plan_sha256"
             plan_bytes = (source / "esa-plan.json").read_bytes()
-            xp_plan = json.loads(plan_bytes)
-            photometry = PRODUCTS["photometry"] + "/"
-            xp_documents = {
-                path: digest for path, digest in documents.items() if not path.startswith(photometry)
+            upstream_plan = json.loads(plan_bytes)
+            prefix = PRODUCTS[new_product] + "/"
+            inherited = {
+                path: digest for path, digest in documents.items() if not path.startswith(prefix)
             }
-            if xp_plan != {**plan, "manifests": xp_documents}:
-                raise ValueError(f"Existing XP preparation has different inputs: {source}")
-            if set(regions) - inventories["photometry"].keys():
-                raise ValueError("ESA photometry inventory is missing an XP region")
-            plan.update(
-                xp_plan_sha256=hashlib.sha256(plan_bytes).hexdigest(),
-                aion_scalar_columns=AION_SCALAR_SCHEMA.names,
-            )
-            run = run.with_name(f"{mode}-aion")
+            expected = {**plan, "manifests": inherited}
+            if (any(upstream_plan.get(key) != value for key, value in expected.items())
+                    or upstream_plan.get("aion_scalar_columns", []) != parent_columns):
+                raise ValueError(f"Existing ESA preparation has different inputs: {source}")
+            for label in products:
+                if set(regions) - inventories[label].keys():
+                    raise ValueError(f"ESA inventory {PRODUCTS[label]} is missing an XP region")
+            plan[parent_digest_key] = hashlib.sha256(plan_bytes).hexdigest()
+            plan["aion_scalar_columns"] = [
+                *parent_columns, *(field.name for fields in products.values() for field in fields)
+            ]
+            if aion_quality:
+                plan["projected_columns"] = {
+                    PRODUCTS[label]: ["source_id", *(field.name for field in fields)]
+                    for label, fields in products.items()
+                }
 
             def prepare_one(region):
-                return enrich_region(source, run, region, inventories, xp_plan, plan, http)
+                return enrich_region(source, run, region, inventories, upstream_plan, plan, http, products)
 
         else:
 
@@ -407,7 +439,9 @@ def main(argv=None):
         "--shard", type=int, default=os.environ.get("SLURM_ARRAY_TASK_ID", "0")
     )
     parser.add_argument("--max-rows", type=positive)
-    parser.add_argument("--aion-scalars", action="store_true", help="Enrich existing XP shards")
+    enrichment = parser.add_mutually_exclusive_group()
+    enrichment.add_argument("--aion-scalars", action="store_true", help="Enrich existing XP shards")
+    enrichment.add_argument("--aion-quality", action="store_true", help="Enrich existing AION shards")
     args = parser.parse_args(argv)
     if not 0 <= args.shard < args.shards:
         parser.error("--shard must be between 0 and --shards minus one")
@@ -417,7 +451,10 @@ def main(argv=None):
     if args.mode == "full" and args.max_rows is not None:
         parser.error("--max-rows is only available in pilot mode")
     limit = (args.max_rows or 50_000) if args.mode == "pilot" else None
-    prepare(args.root, args.mode, workers, args.shards, args.shard, limit, aion_scalars=args.aion_scalars)
+    prepare(
+        args.root, args.mode, workers, args.shards, args.shard, limit,
+        aion_scalars=args.aion_scalars, aion_quality=args.aion_quality,
+    )
 
 
 if __name__ == "__main__":
