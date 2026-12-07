@@ -20,6 +20,7 @@ upload_tools=$3
 export HF_HOME="$HOME/.hf-legacy-north-dr11"
 export HF_HUB_CACHE="$upload_tools/cache/hub"
 export HF_XET_CACHE="$upload_tools/cache/xet"
+export HF_HUB_VERBOSITY="${HF_HUB_VERBOSITY:-info}"
 export XDG_CACHE_HOME="$upload_tools/cache"
 mkdir -p "$HF_HUB_CACHE" "$HF_XET_CACHE"
 
@@ -27,11 +28,25 @@ mkdir -p "$HF_HUB_CACHE" "$HF_XET_CACHE"
 import importlib.metadata
 import json
 import os
+import stat
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
-from huggingface_hub import HfApi, get_token
+from huggingface_hub import CommitOperationAdd, HfApi, get_token
 from huggingface_hub.hf_api import RepoFile
+
+client_version = importlib.metadata.version("huggingface_hub")
+if client_version != "2.6.0":
+    raise SystemExit("Install huggingface_hub==2.6.0 in the upload environment.")
+
+from huggingface_hub._upload_pipeline import pipelined_upload
+from huggingface_hub.lfs import UploadInfo
+from huggingface_hub.utils._runtime import is_xet_available
+
+if not is_xet_available():
+    raise SystemExit("This job requires hf_xet. Install it and enable Xet before resuming the upload.")
 
 repo = "hugging-science/MMU_LegacySurvey_North_DR11"
 primary = "legacysurvey_dr11_north"
@@ -51,9 +66,21 @@ def read_properties(path):
 
 
 def file_size(path):
-    if path.is_symlink() or not path.is_file():
+    file_stat = path.lstat()
+    if not stat.S_ISREG(file_stat.st_mode):
         raise SystemExit(f"Expected a regular file: {path}")
-    return path.stat().st_size
+    return file_stat.st_size
+
+
+def unbuffered_upload_info(cls, path):
+    # UploadInfo.from_path uses peek(512), which fills the 4 MiB buffer on Rusty Ceph.
+    # Keep the same sample and lazy SHA256 while reading exactly the sample size.
+    with open(path, "rb", buffering=0) as stream:
+        return cls(
+            size=os.fstat(stream.fileno()).st_size,
+            sample=stream.read(512),
+            source_path=path,
+        )
 
 
 if not get_token():
@@ -62,7 +89,7 @@ if not get_token():
 api = HfApi(endpoint="https://huggingface.co", token=True)
 repo_args = {"repo_id": repo, "repo_type": "dataset"}
 info = api.dataset_info(repo, expand=["sha", "private"])
-print(f"Target: {repo} | private={info.private} | client={importlib.metadata.version('huggingface_hub')}")
+print(f"Target: {repo} | private={info.private} | client={client_version}")
 
 collection = read_properties(source / "collection.properties")
 if collection.get("hats_primary_table_url") != primary or collection.get("default_margin") != margin:
@@ -98,6 +125,7 @@ for member, row_count, part_count in ((primary, 39_179_955, 99_281), (margin, 5_
     print(f"{member}: {row_count:,} rows | {parts:,} spatial Parquet files")
 
 print(f"HATS inventory: {len(expected):,} files | {sum(expected.values()) / 1e12:.3f} TB")
+hats_paths = sorted(expected)
 expected.update({name: file_size(card / name) for name in card_files})
 
 print("Uploading the dataset card and preview")
@@ -110,12 +138,33 @@ api.upload_folder(
     commit_description=coauthor,
 )
 
-print("Uploading HATS collection with Xet")
-api.upload_folder(
+def prepare_addition(name):
+    operation = CommitOperationAdd(path_in_repo=name, path_or_fileobj=source / name)
+    if operation.upload_info.size != expected[name]:
+        raise SystemExit(f"File changed after inventory: {name}")
+    return operation
+
+
+# Reuse the validated inventory and the client's normal commit operations.
+# Bound the number of pending futures to one batch.
+workers = min(32, 2 * int(os.environ.get("SLURM_CPUS_PER_TASK", "12")))
+print(f"Preparing {len(hats_paths):,} HATS files with {workers} threads and 512-byte samples")
+operations = []
+batch_size = 4096
+with patch.object(UploadInfo, "from_path", classmethod(unbuffered_upload_info)):
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, len(hats_paths), batch_size):
+            operations.extend(pool.map(prepare_addition, hats_paths[start:start + batch_size]))
+            print(f"Prepared {len(operations):,}/{len(hats_paths):,} HATS files")
+
+print("Uploading HATS collection with Xet (resumable)")
+# This is the same pipeline upload_folder() calls in huggingface_hub 2.6.0.
+pipelined_upload(
+    api,
     **repo_args,
-    folder_path=source,
+    add_operations=operations,
+    delete_operations=[],
     revision="main",
-    allow_patterns=[*metadata_files, f"{primary}/**", f"{margin}/**"],
     commit_message="Publish Legacy Surveys North DR11 HATS",
     commit_description=coauthor,
 )
