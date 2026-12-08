@@ -1,0 +1,9 @@
+astroquery>=0.4.12
+roman_datamodels>=1.0
+asdf>=4
+gwcs>=0.24
+astropy>=7
+numpy>=1.26
+sep>=1.4
+requests>=2.31
+beautifulsoup4>=4.12
