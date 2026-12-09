@@ -52,7 +52,9 @@ def plan(root, preset, pilot=0):
     visits = visit_lists(preset)
     api = MastMissions(mission="roman_wfi")
     names = set(map(str, api.get_column_list()["name"]))
-    field = next((f for f in ("program", "program_id", "program_number", "proposal_id") if f in names), None)
+    normalized = {n.lower().replace("_", ""): n for n in names}
+    field = next((normalized[f] for f in ("program", "programid", "programnumber",
+                  "proposalid", "proposalnumber") if f in normalized), None)
     if field is None:
         raise RuntimeError(f"No program identifier in MAST schema: {sorted(names)}")
     found = {}
