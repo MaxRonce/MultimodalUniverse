@@ -90,6 +90,8 @@ The Multimodal Universe currently contains data from the following surveys/modal
 
 The [GALAH DR4 HATS build for MMU v1.6](./scripts/galah_dr4/README.md) is available for local preparation.
 
+The [ZTF DR24 light-curve pipeline](./scripts/ztf_dr24/README.md) covers the full IRSA mirror and MMU HATS builds on Rusty.
+
 We are accepting new datasets! Check out our [contribution guidelines](./CONTRIBUTING.md) for more details.
 
 ## Data License
