@@ -104,6 +104,39 @@ Cette étape réutilise les spectres et les quatre scalaires de `work/esa/full-a
 
 Le build vérifie les 1 824 229 813 sources, l’absence d’exclusions de position, les valeurs nulles et la lecture via LSDB avant d’activer le nouveau catalogue au chemin `$MMU_ROOT/Gaia_dr4_aion`. La version précédente est conservée dans `$ESA_RUN/mmu-backups/Gaia_dr4_aion`. Le rapport de build contient l’empreinte du plan de préparation AION, les inventaires utilisés, les colonnes projetées et les compteurs par champ. La même commande reprend les régions terminées et le checkpoint de build disponible après un échec. Suivre `aion-quality-join.job.id` et `aion-quality-build.job.id` dans `ESA_RUN`.
 
+## Gaia DR4 LightCurves sur Rusty
+
+La collection `MMU_Gaia_DR4_LightCurves` couvre toute la photométrie standard publiée par transit dans `EpochPhotometry`, soit 121 845 163 512 transits. Le build projette les colonnes utiles depuis le CDN ESA et joint les coordonnées ICRS J2017.5 d’`AllSourceAstrometry` par `source_id`. Chaque ligne HATS contient une source avec `n_transits`, les nombres de points finis `n_g`, `n_bp`, `n_rp` et un `lightcurve` Arrow struct de listes alignées, lisible comme table imbriquée dans LSDB. Les temps par bande sont conservés en `BJD(TCB) − 2455197.5` jours, avec les flux natifs en électrons/s, leurs erreurs publiées et les flags de transit. Les champs non finis sont encodés en `NULL`. Toutes les longueurs et tous les transits publiés sont conservés, sans interpolation ni padding. Les éventuelles sources sans coordonnées utilisables sont conservées dans `unlocated/*.arrow` et comptées dans le rapport. [Schéma ESA](https://gea.esac.esa.int/archive/documentation/GDR4/Gaia_archive/chap_datamodel/sec_dm_photometry/ssec_dm_epoch_photometry.html)
+
+```bash
+cd "$HOME/MultimodalUniverse-gaia-dr4"
+git pull --ff-only
+module load python/3.11
+command -v uv >/dev/null || module load uv
+
+BASE=/mnt/ceph/users/polymathic/external_data/astro/Gaia_DR4
+WORK="$BASE/lightcurves"
+MMU=/mnt/ceph/users/polymathic/MultimodalUniverse_v1.6
+export GAIA_DR4_PYTHON="$BASE/esa-tmp.xBrqVW/venv/bin/python"
+uv pip install --python "$GAIA_DR4_PYTHON" --only-binary=:all: 'duckdb>=1.5,<2'
+bash scripts/gaia_dr4/submit_lightcurves_rusty.sh pilot "$WORK"
+```
+
+La commande utilise l’environnement existant du projet Gaia. Le pilote traite la plus petite région ESA complète et publie dans `$WORK/pilot/hats/MMU_Gaia_DR4_LightCurves_pilot`. Un troisième argument permet de choisir une autre région dans un nouveau dossier de travail. Après validation du pilote et du quota, exécuter `bash scripts/gaia_dr4/submit_lightcurves_rusty.sh full "$WORK" "$MMU"` pour soumettre la préparation et le build dépendant. Le catalogue complet est publié dans `$MMU/MMU_Gaia_DR4_LightCurves` après vérification des comptes de sources et transits et d’une lecture LSDB.
+
+Les nœuds Slurm téléchargent les colonnes par requêtes Range. Les projections et le tri externe temporaires se trouvent dans `$WORK/<mode>/_gaia_prepare_scratch/`, les lots durables dans `$WORK/<mode>/prepared/`, le staging HATS dans `$WORK/<mode>/hats/` et les logs dans `$WORK/logs/`. Les identifiants Slurm sont dans `$WORK/<mode>-prepare.job.id` et `$WORK/<mode>-build.job.id`. Après l’arrêt des jobs, la même soumission réutilise les régions validées et les checkpoints HATS. Pour le tout-ciel, réserver environ 4,6 To de lecture réseau et de l’ordre de 6 To de Parquet principal d’après les échantillons, en plus de la marge, des lots et du scratch de build. Le rapport `gaia-dr4-lightcurves-build.json` inclut les comptes, les inventaires et la révision du code.
+
+Un lot peut être lu avec LSDB ou sous forme compacte pour un tokenizer à longueurs variables. Passer un fichier Parquet du catalogue principal à `iter_lightcurve_batches`. La courbe `i` est une tranche de `batch.transits` entre `batch.offsets[i]` et `batch.offsets[i+1]`.
+
+```python
+from mmu.gaia_lightcurves import iter_lightcurve_batches
+
+for batch in iter_lightcurve_batches(primary_parquet_file):
+    source_ids = batch.sources['source_id']
+    offsets = batch.offsets
+    first_curve = batch.curve(0)
+```
+
 ## 2. Repartir des archives déjà téléchargées
 
 Le build lit les dix archives `XpContinuousMeanSpectrum-part01.tar` à `XpContinuousMeanSpectrum-part10.tar` et `AllSourceAstrometry.tar` sous `$GAIA_DR4_ROOT/raw/dza/`. Si les onze archives sont déjà présentes, ce bloc contrôle leur présence, crée les reçus de validation qui manquent et soumet le build tout ciel sans retélécharger les TAR. Il réutilise l’index de positions et les préparations déjà terminées.

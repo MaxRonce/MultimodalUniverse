@@ -42,6 +42,7 @@ PRODUCTS = {
     "xp": "Spectroscopy/XpContinuousMeanSpectrum",
     "photometry": "All-source/AllSourcePhotometry",
     "xp_summary": "Spectroscopy/XpSummary",
+    "epoch_photometry": "Photometry/EpochPhotometry",
 }
 AION_FIELDS = {"positions": [AION_SCALAR_SCHEMA[0]], "photometry": list(AION_SCALAR_SCHEMA)[1:]}
 PARQUET_PATH = re.compile(
@@ -332,19 +333,23 @@ def prepare_region(run, region, inventories, plan, http):
     return publish_shards(run / "prepared" / region, esa_region_input(plan, region), build)
 
 
-def prepare(root, mode, workers, shards, shard, max_rows, *, aion_scalars=False, aion_quality=False):
+def http_pool(workers):
     retries = urllib3.Retry(
         total=5,
         backoff_factor=1,
         status_forcelist=(429, 500, 502, 503, 504),
     )
-    with urllib3.PoolManager(
+    return urllib3.PoolManager(
         maxsize=workers,
         block=True,
         retries=retries,
         timeout=urllib3.Timeout(connect=10, read=90),
         headers={"User-Agent": "MultimodalUniverse-Gaia-DR4/1.0"},
-    ) as http:
+    )
+
+
+def prepare(root, mode, workers, shards, shard, max_rows, *, aion_scalars=False, aion_quality=False):
+    with http_pool(workers) as http:
         labels = ["positions", "xp"]
         if aion_scalars or aion_quality:
             labels.append("photometry")

@@ -40,6 +40,19 @@ case "$stage" in
         shift 2
         exec "$python" -m scripts.gaia_dr4.esa --root "$GAIA_DR4_ROOT" --mode "$selection" "$@"
         ;;
+    lc-prepare|lc-build)
+        case "$selection" in pilot|full) ;; *) echo 'Specify pilot or full' >&2; exit 2 ;; esac
+        shift 2
+        lightcurves=("$python" -u -m scripts.gaia_dr4.lightcurves --root "$GAIA_DR4_ROOT")
+        if [[ "$stage" == lc-prepare ]]; then
+            exec "${lightcurves[@]}" prepare --mode "$selection" "$@"
+        fi
+        if [[ -n "${SLURM_TMPDIR:-}" ]]; then
+            export DASK_TEMPORARY_DIRECTORY=${DASK_TEMPORARY_DIRECTORY:-$SLURM_TMPDIR}
+        fi
+        exec "${lightcurves[@]}" build --mode "$selection" \
+            --workers "${SLURM_CPUS_PER_TASK:-4}" --code-revision "$(git rev-parse HEAD)" "$@"
+        ;;
     esa-publish-aion|esa-publish-aion-quality)
         mmu_root=${2:?Specify the MMU dataset root}
         name=Gaia_dr4_aion
