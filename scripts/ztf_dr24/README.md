@@ -4,7 +4,7 @@ Le téléchargement réplique la collection publique **ZTF DR24 Lightcurves HATS
 
 ## Télécharger le miroir complet
 
-Sur Rusty, utiliser un checkout accessible aux nœuds Slurm et un AWS CLI accessible sur leur `PATH`. `ZTF_AWS` accepte aussi le chemin absolu de l’exécutable. Le bucket est public et AWS CLI utilise `--no-sign-request`. [AWS CLI `s3 sync`](https://docs.aws.amazon.com/cli/latest/reference/s3/sync.html)
+Sur le nœud de connexion Rusty, utiliser un checkout accessible aux nœuds Slurm. `setup-aws` installe AWS CLI v2 dans `$ZTF_ROOT/tools/` sans `sudo`, avec `curl` et `unzip`. Le job utilise cet exécutable par son chemin sur Ceph. Un `aws` disponible dans le `PATH` ou un chemin fourni par `ZTF_AWS` fonctionne aussi. Le bucket est public et le transfert utilise `--no-sign-request`. [Installation AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) · [AWS CLI `s3 sync`](https://docs.aws.amazon.com/cli/latest/reference/s3/sync.html)
 
 ```bash
 git clone --branch codex/ztf-dr24 --single-branch \
@@ -14,14 +14,13 @@ cd MMU-ztf-dr24
 WORK=/mnt/ceph/users/polymathic/external_data/astro/
 export ZTF_ROOT="${WORK%/}/ZTF_DR24"
 mkdir -p "$ZTF_ROOT/logs"
-aws --version
+bash scripts/ztf_dr24/rusty.sh setup-aws "$ZTF_ROOT" && \
 
 DOWNLOAD=$(sbatch --parsable --partition=genx --job-name=ztf-dr24-download \
   --cpus-per-task=2 --mem=8G --time=2-00:00:00 \
   --output="$ZTF_ROOT/logs/download-%j.log" \
-  scripts/ztf_dr24/rusty.sh download "$ZTF_ROOT")
-DOWNLOAD=${DOWNLOAD%%;*}
-printf '%s\n' "$DOWNLOAD" > "$ZTF_ROOT/download.job.id"
+  scripts/ztf_dr24/rusty.sh download "$ZTF_ROOT") && \
+  printf '%s\n' "${DOWNLOAD%%;*}" > "$ZTF_ROOT/download.job.id"
 ```
 
 ```bash
