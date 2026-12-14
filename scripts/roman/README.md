@@ -17,7 +17,11 @@ export ROMAN_ROOT="/mnt/ceph/users/$USER/roman-l3-full"
 bash scripts/roman/submit_coadds.sh -p gen
 ```
 
-The launcher creates a virtual environment under the run root, tests it, builds
+The launcher reuses a compatible environment or creates one under the run root.
+It requires Python 3.11 or newer. An older venv is left in place and the launcher
+uses venv-roman instead. If no compatible Python is on PATH, it uses uv to
+bootstrap Python 3.12 on shared storage. It records the interpreter in
+python-path.txt, checks Roman support in Astroquery, runs the tests, builds
 a frozen manifest on the login node and prints the L3 and L4 download volume.
 It prompts for W&B login when needed. One Slurm job runs a pool of eight CPU
 workers by default. Override ROMAN_JOBS or pass sbatch options such as -t after
@@ -36,7 +40,7 @@ and set ROMAN_PYTHON to its absolute Python path.
 - Workers need HTTPS access to MAST and W&B for online runs. If compute nodes
   are offline, run the launcher with ROMAN_PREFETCH=1 WANDB_MODE=offline on
   a networked node. This downloads all selected inputs before sbatch. Upload
-  the log later with `"$ROMAN_ROOT/venv/bin/wandb" sync "$(cat "$ROMAN_ROOT/tracking.txt")"`.
+  the log later with `"$(cat "$ROMAN_ROOT/python-path.txt")" -m wandb sync "$(cat "$ROMAN_ROOT/tracking.txt")"`.
   WANDB_MODE=disabled produces local reports only.
 - Follow `squeue -u "$USER"` and `$ROMAN_ROOT/logs/coadds-<jobid>.log`.
   tracking.txt contains the W&B run URL or offline path. WANDB_PROJECT defaults
