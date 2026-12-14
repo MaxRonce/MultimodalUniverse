@@ -142,6 +142,16 @@ bash scripts/gaia_dr4/submit_lightcurves_rusty.sh build-only "$WORK" "$MMU"
 
 Le pixel HEALPix d’ordre 10 le plus dense contient 53 795 sources. Le build tout ciel autorise désormais 65 536 sources par partition et travaille dans `$WORK/full/hats/order10-rows65536/`. Le premier essai avec ce seuil refait la répartition à partir des Parquet locaux. Les anciens fichiers du build à 32 768 restent intacts. Les tentatives suivantes reprennent les checkpoints compatibles du nouveau répertoire. Cette limite ne filtre aucune source et conserve la longueur de chaque courbe.
 
+Sur Rusty le build tout ciel demande 8 CPU et 128 Gio. Le client garde au plus 16 tâches de fichiers en vol pour le catalogue et la marge. Ce réglage laisse les paramètres de partitionnement et les checkpoints inchangés. Pour reprendre après une interruption pendant `Catalog: Reducing`, relancer `build-only` avec le même environnement et vérifier `resume=True` dans le log. HATS vérifie les entrées, réutilise le découpage terminé et recherche les marqueurs des pixels déjà assemblés.
+
+Les lignes `Catalog reducing`, `Margin mapping` et `Margin reducing` affichent les tâches terminées pendant la tentative courante et leur débit. La barre HATS peut apparaître seulement à la fin de chaque phase, après la soumission des tâches. Une barre à 100 % ne suffit pas pour conclure à la publication. Vérifier la fin du job et le rapport final.
+
+```bash
+job=$(cat "$WORK/full-build.job.id")
+sacct -X -j "$job" -o JobID,State,Elapsed,ExitCode
+tail -c 32000 "$WORK/logs/gaia-lc-full-build-$job.log" | tr '\r' '\n' | tail -n 10
+```
+
 ### Lire les courbes
 
 Un lot peut être lu avec LSDB ou sous forme compacte pour un tokenizer à longueurs variables. Passer un fichier Parquet du catalogue principal à `iter_lightcurve_batches`. La courbe `i` est une tranche de `batch.transits` entre `batch.offsets[i]` et `batch.offsets[i+1]`.

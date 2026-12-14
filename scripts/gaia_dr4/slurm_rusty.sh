@@ -50,6 +50,7 @@ case "$stage" in
         if [[ -n "${SLURM_TMPDIR:-}" ]]; then
             export DASK_TEMPORARY_DIRECTORY=${DASK_TEMPORARY_DIRECTORY:-$SLURM_TMPDIR}
         fi
+        export DASK_DISTRIBUTED__COMM__TIMEOUTS__TCP=${DASK_DISTRIBUTED__COMM__TIMEOUTS__TCP:-120s}
         exec "${lightcurves[@]}" build --mode "$selection" \
             --workers "${SLURM_CPUS_PER_TASK:-4}" --code-revision "$(git rev-parse HEAD)" "$@"
         ;;

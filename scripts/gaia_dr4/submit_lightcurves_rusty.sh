@@ -38,7 +38,8 @@ case "$mode" in
         prepare_options=(--workers 4 --shards 64)
         build_options=(--publish-to "$mmu_root")
         prep_cpus=4 prep_mem=32G prep_time=12:00:00
-        build_cpus=16 build_mem=128G build_time=2-00:00:00
+        # A reducer materializes and sorts an entire partition of nested arrays.
+        build_cpus=8 build_mem=128G build_time=2-00:00:00
         prepare_log="gaia-lc-full-prepare-%A_%a.log"
         ;;
     *) printf 'Expected pilot, full or build-only, got %s\n' "$mode" >&2; exit 2 ;;

@@ -1,14 +1,26 @@
-"""Sparse row-count mapping for the hats-import 0.9 catalog runner."""
+"""Sparse row counts and bounded file-task submission for hats-import 0.9."""
 
 import os
 import tempfile
-from collections import Counter, deque
+from collections import Counter
 from pathlib import Path
+from queue import SimpleQueue
+from time import monotonic
 
 import numpy as np
 from hats.pixel_math.sparse_histogram import SparseHistogram
 from hats_import.catalog import map_reduce
 from hats_import.catalog.resume_plan import ResumePlan
+from hats_import.margin_cache import margin_cache_map_reduce as margin
+
+
+_STAGES = {
+    map_reduce.map_to_pixels: "Catalog mapping",
+    map_reduce.split_pixels: "Catalog splitting",
+    map_reduce.reduce_pixel_shards: "Catalog reducing",
+    margin.map_pixel_shards: "Margin mapping",
+    margin.reduce_margin_shards: "Margin reducing",
+}
 
 
 def _map_sparse(
@@ -70,11 +82,19 @@ def _map_sparse(
 
 
 class SparseMappingClient:
-    """Apply backpressure to file-producing catalog mapping tasks only."""
+    """Bound outstanding work while returning real futures to the HATS runner.
+
+    The runner submits an entire stage before it starts waiting. Drain in
+    completion order so a dense pixel cannot hold up the other workers.
+    """
 
     def __init__(self, client, max_in_flight=16):
         self.client = client
-        self.pending = deque()
+        if max_in_flight < 1:
+            raise ValueError("max_in_flight must be positive")
+        self.pending = set()
+        self.ready = SimpleQueue()
+        self.stage = None
         self.max_in_flight = max_in_flight
         self.verified_storage = False
 
@@ -82,16 +102,21 @@ class SparseMappingClient:
         return getattr(self.client, name)
 
     def submit(self, func, *args, **kwargs):
-        if func is not map_reduce.map_to_pixels:
-            self.finish_mapping()
+        stage = _STAGES.get(func)
+        if stage != self.stage:
+            self.finish()
+            self.stage = stage
+            self.completed = 0
+            self.started = self.last_log = monotonic()
+        if stage is None:
             return self.client.submit(func, *args, **kwargs)
 
         if len(self.pending) >= self.max_in_flight:
-            self.pending.popleft().result()
-        future = self.client.submit(_map_sparse, *args, **kwargs, pure=False)
-        if self.verified_storage:
-            self.pending.append(future)
-        else:
+            self._consume()
+        task = _map_sparse if func is map_reduce.map_to_pixels else func
+        kwargs["pure"] = False
+        future = self.client.submit(task, *args, **kwargs)
+        if task is _map_sparse and not self.verified_storage:
             path, order, rows = future.result()
             saved = SparseHistogram.from_file(path)
             if int(saved.order) != order or int(saved.counts.sum()) != rows:
@@ -99,13 +124,30 @@ class SparseMappingClient:
                     f"Mapping checkpoint differs between worker and client: {path}"
                 )
             self.verified_storage = True
+            self.completed += 1
+        else:
+            self.pending.add(future)
+            future.add_done_callback(self.ready.put)
         return future
 
-    def finish_mapping(self):
-        while self.pending:
-            self.pending.popleft().result()
+    def _consume(self):
+        future = self.ready.get()
+        self.pending.remove(future)
+        # Native hats-import checks only 'error', so propagate cancellations too.
+        if future.status != "finished":
+            future.result()
+        self.completed += 1
+        now = monotonic()
+        if self.completed == 1 or now - self.last_log >= 30:
+            rate = self.completed / max(now - self.started, 0.001)
+            print(f"{self.stage}: {self.completed:,} completed this run ({rate:.2f}/s)", flush=True)
+            self.last_log = now
 
-    def cancel_mapping(self):
+    def finish(self):
+        while self.pending:
+            self._consume()
+
+    def cancel_pending(self):
         if self.pending:
             self.client.cancel(list(self.pending))
             self.pending.clear()
