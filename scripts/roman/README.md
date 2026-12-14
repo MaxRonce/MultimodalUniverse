@@ -1,5 +1,50 @@
 # Roman WFI imaging for the Multimodal Universe
 
+## Count extragalactic candidates before downloading images
+
+For an existing commissioning inventory on Rusty, run from the repository root:
+
+```bash
+bash scripts/roman/submit_quality.sh inventory
+bash scripts/roman/submit_quality.sh count
+```
+
+The source defaults to /mnt/ceph/users/$USER/roman-l3-full (ROMAN_INVENTORY).
+The new output directory is /mnt/ceph/users/$USER/roman-l3-quality
+(ROMAN_QUALITY_ROOT). The first command reports the original volume by program
+and the selected volume. The second runs a catalog-only job and writes
+census.json. Cached L4 files are reused in place. Uncached L4 files are
+downloaded to job scratch, inspected and released. The default upper limit
+on their nominal input size is 25 decimal GB (ROMAN_MAX_CATALOG_GB).
+
+The selection includes Abell 3128, Fornax A, COSMOS, NGC 1433 from 16 Nov
+and PFAC deep from 6 Nov 2026. Dates come from RDox for groups H and O.
+The selection excludes the LMC, Galactic bulge, star fields, defocused
+epochs and the pre-final-focus HLWAS and HLTDS tests. Filters and observing
+conditions vary across the retained visits. The L4 cuts require is_extended,
+image_flags=0 and a finite positive Kron error. The count is per matched
+candidate using the largest qualifying single-visit Kron S/N. It can miss
+sources detectable only in a deeper stack. It differs from the later
+0.4 arcsec aperture measurement on the extracted images.
+
+After inspecting census.json, choose an object limit and an uncached L3
+transfer budget. For example:
+
+```bash
+ROMAN_SNR=10 ROMAN_MAX_OBJECTS=100000 ROMAN_MAX_L3_GB=1000 bash scripts/roman/submit_quality.sh cutouts
+```
+
+This submits cutouts with W&B, then MMU HATS after successful extraction.
+The highest-S/N candidates are retained first. Every source uses its
+anchor skycell for all filters. Neighboring tiles are excluded, so coverage
+can be incomplete at edges. Workers read one complete uncached ASDF at a time
+and stage per-visit stamps for one tile under SLURM_TMPDIR, TMPDIR or /tmp.
+The network budget counts nominal product sizes before starting the job.
+Retries may transfer additional bytes. The cap is independent of disk use.
+Ceph still holds merged cutouts, metrics, Parquet, HATS and HATS work files.
+The original raw cache is read-only. Use a fresh quality directory to
+change the sample after extraction starts. To resume, rerun the same command.
+
 ## Build the MMU Roman HATS collection on Rusty
 
 Use Python 3.12 and a shared volume. From the repository root, this runs a
