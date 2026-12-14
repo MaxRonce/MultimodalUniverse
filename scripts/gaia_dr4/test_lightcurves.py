@@ -1,8 +1,12 @@
+import json
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from mmu.gaia_lightcurves import pack_lightcurve_batch
+from scripts.gaia_dr4 import lightcurves as lc
 from scripts.gaia_dr4.lightcurves import EPOCH_SCHEMA, pack_sources, project_transits, whole_source_batches
 
 
@@ -48,3 +52,46 @@ def test_projection_selects_by_name_when_column_order_differs(tmp_path):
     assert rows == 5
     assert output.schema.equals(EPOCH_SCHEMA, check_metadata=True)
     assert output["g_obs_time"].equals(table["g_obs_time"])
+
+
+def test_full_build_accepts_dense_pixel_and_isolates_old_checkpoints(tmp_path, monkeypatch):
+    from hats.pixel_math.partition_stats import generate_alignment
+    from mmu import hats_import
+
+    run = tmp_path / "full"
+    region = run / "prepared" / "000"
+    region.mkdir(parents=True)
+    plan = {"mode": "full", "regions": ["000"], "manifests": {}, "schema_version": 1}
+    (run / "esa-plan.json").write_text(json.dumps(plan))
+    receipt = {
+        "input": lc.region_input(plan, "000"), "input_transits": lc.EPOCH_ROWS,
+        "transits": lc.EPOCH_ROWS, "unlocated_transits": 0,
+    }
+    (region / "provenance.json").write_text(json.dumps(receipt))
+    marker = f"_hats_ingest_scratch/hats_import_{lc.CATALOG}/.mmu_hats_owned.json"
+    old = run / "hats" / marker
+    old.parent.mkdir(parents=True)
+    old.write_text("legacy")
+    attempts = []
+
+    def ingest(source, output, name, **options):
+        assert source == run / "prepared"
+        assert output != run / "hats"
+        assert options["highest_healpix_order"] == 10
+        # A small histogram exercises the same per-pixel limit as order 10.
+        counts = np.zeros(48, dtype=np.int64)
+        counts[0] = 53_795
+        alignment = generate_alignment(counts, highest_order=1, threshold=options["pixel_threshold"])
+        assert alignment[0][2] == counts[0]
+        attempts.append(options["resume"])
+        checkpoint = output / marker
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint.touch()
+        raise InterruptedError("stop after mapping")
+
+    monkeypatch.setattr(hats_import, "write_hats_from_parquet_dir", ingest)
+    for _ in range(2):
+        with pytest.raises(InterruptedError, match="stop after mapping"):
+            lc.main(["--root", str(tmp_path), "build", "--mode", "full", "--publish-to", str(tmp_path)])
+    assert attempts == [False, True]
+    assert old.read_text() == "legacy"

@@ -126,6 +126,24 @@ La commande utilise l’environnement existant du projet Gaia. Le pilote traite 
 
 Les nœuds Slurm téléchargent les colonnes par requêtes Range. Les projections et le tri externe temporaires se trouvent dans `$WORK/<mode>/_gaia_prepare_scratch/`, les lots durables dans `$WORK/<mode>/prepared/`, le staging HATS dans `$WORK/<mode>/hats/` et les logs dans `$WORK/logs/`. Les identifiants Slurm sont dans `$WORK/<mode>-prepare.job.id` et `$WORK/<mode>-build.job.id`. Après l’arrêt des jobs, la même soumission réutilise les régions validées et les checkpoints HATS. Pour le tout-ciel, réserver environ 4,6 To de lecture réseau et de l’ordre de 6 To de Parquet principal d’après les échantillons, en plus de la marge, des lots et du scratch de build. Le rapport `gaia-dr4-lightcurves-build.json` inclut les comptes, les inventaires et la révision du code.
 
+### Reprendre uniquement le build HATS tout ciel
+
+Une fois la préparation terminée et le job de build arrêté, la commande suivante soumet un seul job. Elle réutilise `$WORK/full/prepared/` et vérifie le plan ESA, les reçus régionaux et le total des transits avant l’ingestion. Elle conserve l’identifiant de préparation et actualise `full-build.job.id`.
+
+```bash
+cd "$HOME/MultimodalUniverse-gaia-dr4"
+module load python/3.11
+BASE=/mnt/ceph/users/polymathic/external_data/astro/Gaia_DR4
+WORK="$BASE/lightcurves"
+MMU=/mnt/ceph/users/polymathic/MultimodalUniverse_v1.6
+export GAIA_DR4_PYTHON="$BASE/esa-tmp.xBrqVW/venv/bin/python"
+bash scripts/gaia_dr4/submit_lightcurves_rusty.sh build-only "$WORK" "$MMU"
+```
+
+Le pixel HEALPix d’ordre 10 le plus dense contient 53 795 sources. Le build tout ciel autorise désormais 65 536 sources par partition et travaille dans `$WORK/full/hats/order10-rows65536/`. Le premier essai avec ce seuil refait la répartition à partir des Parquet locaux. Les anciens fichiers du build à 32 768 restent intacts. Les tentatives suivantes reprennent les checkpoints compatibles du nouveau répertoire. Cette limite ne filtre aucune source et conserve la longueur de chaque courbe.
+
+### Lire les courbes
+
 Un lot peut être lu avec LSDB ou sous forme compacte pour un tokenizer à longueurs variables. Passer un fichier Parquet du catalogue principal à `iter_lightcurve_batches`. La courbe `i` est une tranche de `batch.transits` entre `batch.offsets[i]` et `batch.offsets[i+1]`.
 
 ```python

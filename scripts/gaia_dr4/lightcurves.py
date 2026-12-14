@@ -35,6 +35,9 @@ CATALOG = "MMU_Gaia_DR4_LightCurves"
 PRODUCT = "epoch_photometry"
 EPOCH_ROWS = 121_845_163_512
 REGION_COUNT = 1788
+# The densest order-10 pixel in the full DR4 epoch sample has 53,795 sources.
+FULL_PIXEL_THRESHOLD = 65_536
+HIGHEST_ORDER = 10
 BANDS = ("g", "bp", "rp")
 REPORT = "gaia-dr4-lightcurves-build.json"
 TIME_METADATA = {"unit": "d", "time_scale": "TCB", "reference": "BJD - 2455197.5"}
@@ -241,7 +244,11 @@ def build_catalog(args):
 
     run = args.root / args.mode
     source = run / "prepared"
-    output = run / "hats"
+    hats = run / "hats"
+    pixel_threshold = FULL_PIXEL_THRESHOLD if args.mode == "full" else 32_768
+    # Keep the original lock, but isolate both partial output and checkpoints
+    # from the incompatible 32,768-row full build. Preserve the pilot path.
+    output = hats / f"order{HIGHEST_ORDER}-rows{pixel_threshold}" if args.mode == "full" else hats
     name = CATALOG if args.mode == "full" else f"{CATALOG}_pilot"
     stage = output / name
     final = args.publish_to / name if args.publish_to else stage
@@ -262,7 +269,7 @@ def build_catalog(args):
     output.mkdir(parents=True, exist_ok=True)
     if output.stat().st_dev != final.parent.stat().st_dev:
         raise ValueError("Staging and publication must share a filesystem")
-    with FileLock(output / "lightcurves-build.lock", timeout=0):
+    with FileLock(hats / "lightcurves-build.lock", timeout=0):
         if (final / REPORT).is_file():
             saved = json.loads((final / REPORT).read_text(encoding="utf-8"))
             if saved["esa_plan"] != plan or any(saved[key] != count for key, count in totals.items()):
@@ -273,9 +280,11 @@ def build_catalog(args):
             raise FileExistsError(final)
         if not (stage / REPORT).is_file():
             checkpoint = output / "_hats_ingest_scratch" / f"hats_import_{name}" / ".mmu_hats_owned.json"
+            print(f"HATS order <= {HIGHEST_ORDER}, <= {pixel_threshold:,} sources/pixel, "
+                  f"resume={checkpoint.is_file()}, staging={output}", flush=True)
             write_hats_from_parquet_dir(
                 source, output, name, n_workers=args.workers, debug=args.debug,
-                chunksize=8192, pixel_threshold=32_768, highest_healpix_order=10,
+                chunksize=8192, pixel_threshold=pixel_threshold, highest_healpix_order=HIGHEST_ORDER,
                 compression_level=3, sparse_mapping=True, resume=checkpoint.is_file(), retain_checkpoints=True,
             )
             verify_collection(stage, totals)
@@ -285,7 +294,10 @@ def build_catalog(args):
                     auxiliary = stage / "unlocated"
                     auxiliary.mkdir(exist_ok=True)
                     shutil.copyfile(missing, auxiliary / f"{region}.arrow")
-            atomic_json(stage / REPORT, {**totals, "esa_plan": plan, "source": esa.CDN, "code_revision": args.code_revision})
+            atomic_json(stage / REPORT, {
+                **totals, "esa_plan": plan, "source": esa.CDN, "code_revision": args.code_revision,
+                "pixel_threshold": pixel_threshold, "highest_healpix_order": HIGHEST_ORDER,
+            })
             cleanup_hats_ingest_workspace(output, name)
         if final != stage:
             stage.rename(final)
