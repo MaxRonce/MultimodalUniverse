@@ -32,7 +32,60 @@ test -s "$ZTF_ROOT/download-complete.txt" && du -sh "$ZTF_ROOT/raw"
 
 Les fichiers vivent dans `$ZTF_ROOT/raw/`, directement ouvrable avec `lsdb.open_catalog()`. À la fin du transfert, le script écrit `download-complete.txt`. Après expiration ou erreur réseau, relancer la même soumission. `aws s3 sync` réutilise les objets déjà présents et reprend le transfert des objets manquants ou incomplets. [Suivi Slurm à Flatiron](https://sciware.flatironinstitute.org/40_SummerIntro/cluster.html)
 
-## Choisir une sélection pour un build
+## Publier le build `clean30` dans MMU v1.6
+
+Le build retient les époques dont `catflags == 0`, le temps, la magnitude et son erreur sont finis, et `magerr > 0`. Il conserve ensuite les `objectid` qui ont au moins **30 époques restantes**. Un `objectid` correspond à une courbe native dans une bande, un champ et un quadrant. Le produit garde les mesures en HMJD et magnitudes ZTF, le compte brut `n_epochs_raw`, le compte retenu `n_epochs` et les identifiants source. [Définitions DR24](https://irsa.ipac.caltech.edu/data/ZTF/docs/releases/dr24/ztf_release_notes_dr24.pdf#page=17) · [Filtrage des époques IRSA](https://irsa.ipac.caltech.edu/data/ZTF/docs/releases/dr24/ztf_release_notes_dr24.pdf#page=10)
+
+Depuis ton checkout sur le **nœud de connexion Rusty**, prépare l’environnement puis soumets les jobs. L’inventaire du miroir, la préparation, l’ingestion et la validation s’exécutent sur les nœuds Slurm.
+
+```bash
+(
+  set -euo pipefail
+  cd ~/MMU-ztf-dr24
+  git pull --ff-only origin codex/ztf-dr24
+
+  ZTF_ROOT=/mnt/ceph/users/polymathic/external_data/astro/ZTF_DR24
+  MMU_ROOT=/mnt/ceph/users/polymathic/MultimodalUniverse_v1.6
+  export ZTF_PYTHON="$ZTF_ROOT/venv/bin/python"
+  if [[ ! -x "$ZTF_PYTHON" ]]; then
+    uv venv --python 3.11 "$ZTF_ROOT/venv"
+  fi
+  uv pip install --python "$ZTF_PYTHON" -r hats-requirements.txt 'lsdb==0.9.0'
+
+  bash scripts/ztf_dr24/submit_rusty.sh "$ZTF_ROOT" "$MMU_ROOT"
+)
+```
+
+La soumission lance trois étapes sur `genx` par défaut. Le plan inventorie le catalogue principal et répartit les Parquet source par taille. La préparation utilise un tableau de **128 tâches, 8 simultanées**, avec des reçus persistants par fichier. Dès que l’ensemble du tableau réussit, l’ingestion HATS démarre sur une allocation de **16 CPU et 128 Gio**, avec **12 workers Dask**. Elle écrit les Parquet ZSTD et une marge de 10″. `ZTF_PREP_CONCURRENCY` règle le nombre de tâches simultanées, et `ZTF_SLURM_PARTITION` permet de choisir une autre partition. [Dépendances Slurm pour les tableaux](https://slurm.schedmd.com/job_array.html#dependencies) · [Ingestion MMU](../../docs/hats_integration.md)
+
+Les Parquet préparés, les reçus, les logs et le scratch restent dans `$ZTF_ROOT/runs/mmu-v1.6-clean30/`. Prévois sur Ceph l’espace pour ces fichiers et le HATS en plus du miroir source. Le build vérifie les effectifs d’entrée, les nombres de courbes et d’époques en sortie, le minimum de 30 points et une lecture LSDB. Il déplace ensuite atomiquement la collection validée vers **`$MMU_ROOT/MMU_ZTF_DR24_LightCurves/`** sur le même système de fichiers.
+
+### Suivre les jobs et vérifier la publication
+
+```bash
+ZTF_ROOT=/mnt/ceph/users/polymathic/external_data/astro/ZTF_DR24
+MMU_ROOT=/mnt/ceph/users/polymathic/MultimodalUniverse_v1.6
+RUN="$ZTF_ROOT/runs/mmu-v1.6-clean30"
+JOBS=$(paste -d, "$RUN/plan.job.id" "$RUN/prepare.job.id" "$RUN/build.job.id")
+sacct -X -j "$JOBS" --format=JobID,JobName%24,State,Elapsed,ExitCode
+
+BUILD=$(cat "$RUN/build.job.id")
+tail -F "$RUN/logs/build-$BUILD.log"
+```
+
+Le log HATS apparaît après la préparation. Après `COMPLETED` et `0:0` pour le dernier job, le rapport final est dans `$MMU_ROOT/MMU_ZTF_DR24_LightCurves/ztf-dr24-build.json`. Les clés `input_rows`, `output_rows`, `input_epochs`, `output_epochs` et `settings` donnent les effectifs du build et la sélection réellement appliquée.
+
+### Reprendre un job interrompu
+
+Si le plan ou le tableau échoue, attends que les jobs du run soient terminés, puis répète la commande de soumission. Les tâches réutilisent les Parquet dont le reçu correspond toujours au fichier préparé. Pour reprendre uniquement HATS après une préparation réussie, utilise le même checkout, les mêmes chemins et l’environnement ci-dessus.
+
+```bash
+bash scripts/ztf_dr24/submit_rusty.sh "$ZTF_ROOT" "$MMU_ROOT" build-only
+```
+
+L’ingestion réutilise son checkpoint quand il existe. La soumission refuse un second job actif pour ce run et la publication protège toute collection déjà présente à la destination.
+
+## Choisir une sélection pour un pilote
 
 Après la fin du téléchargement, créer un environnement Python 3.11 ou 3.12 partagé. Les scripts lisent les Parquet du miroir par lots, gardent une ligne par `objectid` et préservent les bandes, identifiants de champ et quadrant, HMJD, magnitudes, erreurs, coefficients de couleur et flags. La sortie contient `n_epochs_raw` et `n_epochs`. Le writer MMU génère `ra`/`dec` indexés spatialement avec une marge de 10″. [Schéma source DR24](https://irsa.ipac.caltech.edu/data/ZTF/docs/releases/dr24/ztf_release_notes_dr24.pdf#page=17) · [Ingestion MMU](../../docs/hats_integration.md)
 
@@ -61,7 +114,7 @@ sbatch --partition=genx --job-name=ztf-dr24-pilot-hats \
   scripts/ztf_dr24/rusty.sh build --run "$RUN" --debug
 ```
 
-## Construire tout le catalogue
+## Construire manuellement le tout-ciel sans coupe
 
 Choisir `RUN` selon la sélection souhaitée. La commande ci-dessous prépare le tout-ciel sans coupe. Le nombre de tâches Slurm doit correspondre à `--shards`. Les ressources proposées sont un point de départ à ajuster aux mesures du pilote et aux allocations disponibles. Prévoir sur Ceph l’espace du miroir, des Parquet préparés, du scratch HATS et de la collection finale.
 

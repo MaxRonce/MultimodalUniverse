@@ -16,6 +16,7 @@ from filelock import FileLock
 
 SOURCE = "s3://ipac-irsa-ztf/ztf/enhanced/dr24/lc/hats/"
 CATALOG = "MMU_ZTF_DR24_LightCurves"
+BUILD_REPORT = "ztf-dr24-build.json"
 PLAN_VERSION = 1
 INPUT_COLUMNS = ["objectid", "filterid", "fieldid", "rcid", "objra", "objdec", "nepochs", "lightcurve"]
 EPOCH_FIELDS = (
@@ -216,15 +217,52 @@ def verify_lsdb(collection, prepared):
         raise ValueError(f"LSDB could not retrieve the expected ZTF curve for {objectid}: {lengths}")
 
 
+def verify_primary(primary, totals, min_points):
+    metadata = pq.read_metadata(primary / "dataset" / "_metadata")
+    if metadata.num_rows != totals["output_rows"]:
+        raise ValueError(f"HATS count differs from the receipts: {primary}")
+    if min_points == 0:
+        return
+
+    columns = {metadata.schema.column(i).path: i for i in range(metadata.num_columns)}
+    epochs = 0
+    for i in range(metadata.num_row_groups):
+        group = metadata.row_group(i)
+        counts = group.column(columns["n_epochs"]).statistics
+        if counts is None or counts.min is None or counts.min < min_points:
+            raise ValueError(f"HATS row group {i} does not verify the {min_points}-point cut")
+        # A nonempty epoch list contributes one Parquet value per epoch.
+        epochs += group.column(columns["lightcurve.hmjd.list.element"]).num_values
+    if epochs != totals["output_epochs"]:
+        raise ValueError(f"HATS epoch count differs from the receipts: {epochs:,}")
+
+
+def check_completed_collection(collection, report):
+    report_path = collection / BUILD_REPORT
+    if collection.is_symlink() or not (collection / "collection.properties").is_file() or not report_path.is_file():
+        raise FileExistsError(f"A validated ZTF DR24 collection is required at {collection}")
+    if read_json(report_path) != report:
+        raise ValueError(f"Existing catalog differs from the prepared data: {collection}")
+
+
 def build(args):
     from mmu.hats_import import cleanup_hats_ingest_workspace, write_hats_from_parquet_dir
 
     run = args.run.resolve()
     plan_bytes = (run / "plan.json").read_bytes()
     plan = json.loads(plan_bytes)
+    settings = plan["settings"]
     out = run / "hats"
-    collection = out / CATALOG
-    report_path = collection / "ztf-dr24-build.json"
+    stage = out / CATALOG
+    final = stage
+    if args.publish_to is not None:
+        if settings["limit"] is not None:
+            raise ValueError("Publication requires the full ZTF DR24 input plan")
+        destination = args.publish_to.resolve(strict=True)
+        if not destination.is_dir() or run.stat().st_dev != destination.stat().st_dev:
+            raise ValueError("The work directory and publication root must share a filesystem")
+        final = destination / CATALOG
+
     with FileLock(run / "build.lock", timeout=0):
         expected = set()
         totals = Counter()
@@ -240,24 +278,32 @@ def build(args):
         if plan["total_rows"] is not None and totals["input_rows"] != plan["total_rows"]:
             raise ValueError(f"Read {totals['input_rows']:,} rows, expected {plan['total_rows']:,} from IRSA")
 
-        report = {**totals, "settings": plan["settings"], "plan_sha256": hashlib.sha256(plan_bytes).hexdigest()}
+        report = {**totals, "settings": settings, "plan_sha256": hashlib.sha256(plan_bytes).hexdigest()}
+        if final != stage and (final.exists() or final.is_symlink()):
+            check_completed_collection(final, report)
+            print(f"Already published: {final}", flush=True)
+            return
+
         checkpoint = out / "_hats_ingest_scratch" / f"hats_import_{CATALOG}" / ".mmu_hats_owned.json"
-        if report_path.is_file():
-            if read_json(report_path) != report:
-                raise ValueError(f"Existing catalog differs from the prepared data: {collection}")
+        if (stage / BUILD_REPORT).is_file():
+            check_completed_collection(stage, report)
         else:
             primary = write_hats_from_parquet_dir(
                 run / "prepared", out, CATALOG, n_workers=args.workers, debug=args.debug,
                 chunksize=8192, pixel_threshold=32_768, highest_healpix_order=10,
                 compression_level=3, sparse_mapping=True, resume=checkpoint.is_file(), retain_checkpoints=True,
             )
-            if pq.read_metadata(Path(primary) / "dataset" / "_metadata").num_rows != totals["output_rows"]:
-                raise ValueError(f"HATS count differs from the receipts: {primary}")
-            verify_lsdb(collection, min(expected))
-            write_json(report_path, report)
+            verify_primary(Path(primary), totals, settings["min_points"])
+            verify_lsdb(stage, min(expected))
+            write_json(stage / BUILD_REPORT, report)
         if checkpoint.is_file():
             cleanup_hats_ingest_workspace(out, CATALOG)
-    print(f"{collection}: {totals['output_rows']:,} curves and {totals['output_epochs']:,} epochs", flush=True)
+        if final != stage:
+            with FileLock(final.parent / f".{CATALOG}.publish.lock", timeout=0):
+                if final.exists() or final.is_symlink():
+                    raise FileExistsError(final)
+                stage.rename(final)
+    print(f"{final}: {totals['output_rows']:,} curves and {totals['output_epochs']:,} epochs", flush=True)
 
 
 def positive(value):
@@ -289,6 +335,7 @@ def main(argv=None):
     ingest.add_argument("--run", type=Path, required=True)
     ingest.add_argument("--workers", type=positive, default=8)
     ingest.add_argument("--debug", action="store_true", help="use one in-process worker")
+    ingest.add_argument("--publish-to", type=Path, help="MMU collection root on the same filesystem")
     ingest.set_defaults(handler=build)
 
     args = parser.parse_args(argv)

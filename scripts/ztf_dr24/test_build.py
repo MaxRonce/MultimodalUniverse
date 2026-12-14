@@ -1,7 +1,10 @@
+from types import SimpleNamespace
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from scripts.ztf_dr24 import build as ztf
 from scripts.ztf_dr24.build import INPUT_COLUMNS, SCHEMA, fingerprint, paths_for, prepare_batch, prepare_file
 
 
@@ -81,3 +84,72 @@ def test_shards_are_resumable_and_empty_results_are_recorded(tmp_path):
     output.write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="Prepared shard changed"):
         prepare_file(tmp_path, 0, source, identity, {"quality": "clean", "min_points": 30}, batch_rows=1)
+
+
+def write_primary_metadata(primary, table):
+    dataset = primary / "dataset"
+    dataset.mkdir(parents=True)
+    footers = []
+    pq.write_table(table, dataset / "part.parquet", row_group_size=1, metadata_collector=footers)
+    pq.write_metadata(table.schema, dataset / "_metadata", metadata_collector=footers)
+
+
+def test_validate_primary_checks_point_cut_and_epoch_count(tmp_path):
+    data = prepare_batch(input_batch([curve(30), curve(31)]), "clean", 30)
+    write_primary_metadata(tmp_path, pa.Table.from_batches([data]))
+    totals = {"output_rows": 2, "output_epochs": 61}
+    ztf.verify_primary(tmp_path, totals, 30)
+    with pytest.raises(ValueError, match="verify the 31-point cut"):
+        ztf.verify_primary(tmp_path, totals, 31)
+    with pytest.raises(ValueError, match="epoch count differs"):
+        ztf.verify_primary(tmp_path, {**totals, "output_epochs": 62}, 30)
+
+
+def test_full_build_publishes_only_after_validation(tmp_path, monkeypatch):
+    writer = pytest.importorskip("mmu.hats_import")
+    run = tmp_path / "run"
+    for folder in ("prepared", "receipts"):
+        (run / folder).mkdir(parents=True)
+    destination = tmp_path / "mmu"
+    destination.mkdir()
+    collection = destination / ztf.CATALOG
+
+    source = tmp_path / "input.parquet"
+    pq.write_table(pa.Table.from_batches([input_batch([curve(31), curve(28)])]), source)
+    settings = {"quality": "clean", "min_points": 30, "limit": None}
+    ztf.write_json(run / "plan.json", {"settings": settings, "files": [{}], "total_rows": 2})
+    prepare_file(run, 0, source, fingerprint(source), settings, batch_rows=1)
+    prepared, _ = paths_for(run, 0)
+    args = SimpleNamespace(run=run, publish_to=destination, workers=1, debug=True)
+
+    def fake_ingest(shards, output, name, **kwargs):
+        stage = output / name
+        primary = stage / name
+        checkpoint = output / "_hats_ingest_scratch" / f"hats_import_{name}" / ".mmu_hats_owned.json"
+        resumes.append(kwargs["resume"])
+        if not kwargs["resume"]:
+            write_primary_metadata(primary, pq.read_table(prepared))
+            (stage / "collection.properties").write_text("collection", encoding="utf-8")
+            checkpoint.parent.mkdir(parents=True)
+            checkpoint.touch()
+        return str(primary)
+
+    resumes = []
+    monkeypatch.setattr(writer, "write_hats_from_parquet_dir", fake_ingest)
+    monkeypatch.setattr(writer, "cleanup_hats_ingest_workspace", lambda *args: None)
+
+    def fail_validation(*args):
+        raise ValueError("simulated LSDB failure")
+
+    monkeypatch.setattr(ztf, "verify_lsdb", fail_validation)
+    with pytest.raises(ValueError, match="simulated LSDB failure"):
+        ztf.build(args)
+    assert not collection.exists()
+
+    monkeypatch.setattr(ztf, "verify_lsdb", lambda *args: None)
+    # The native writer resumes from its retained workspace and reuses the staged Parquet.
+    ztf.build(args)
+    assert ztf.read_json(collection / ztf.BUILD_REPORT)["output_rows"] == 1
+    assert not (run / "hats" / ztf.CATALOG).exists()
+    ztf.build(args)
+    assert resumes == [False, True]
