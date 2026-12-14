@@ -1,12 +1,12 @@
 # Roman WFI imaging for the Multimodal Universe
 
-## Start from Roman coadds on Rusty
+## Build the MMU Roman HATS collection on Rusty
 
 Use Python 3.12 and a shared volume. From the repository root, this runs a
 pilot on two Abell 3128 skycells, keeping all their available visits and filters.
 
 ```bash
-export ROMAN_ROOT="/mnt/ceph/users/$USER/roman-l3-abell-pilot"
+export ROMAN_ROOT="/mnt/ceph/users/$USER/roman-l3-pilot"
 ROMAN_PRESET=abell3128 ROMAN_PILOT=2 bash scripts/roman/submit_coadds.sh -p gen
 ```
 
@@ -14,8 +14,50 @@ For all recommended commissioning imaging with prompt skycell products:
 
 ```bash
 export ROMAN_ROOT="/mnt/ceph/users/$USER/roman-l3-full"
-bash scripts/roman/submit_coadds.sh -p gen
+ROMAN_PRESET=all-curated ROMAN_PILOT=0 ROMAN_OUTPUT=hats bash scripts/roman/submit_coadds.sh -p gen
 ```
+
+By default the launcher submits two jobs. `roman-l3` downloads prompt L3
+coadds and L4 catalogs, extracts the images and logs QA to W&B. After it
+succeeds, `roman-hats` runs `build_parent_sample_hats.py` on those Roman
+shards. Its stdout goes to `logs/hats-<jobid>.log`. The catalog is ready
+when `hats-summary.json` reports `validated: true`. `summary.json` covers
+extraction only. Use ROMAN_OUTPUT=hdf5 for extraction alone.
+
+To convert a completed extraction or resume a failed HATS job, point at the
+same run root. This skips MAST, image processing and W&B login.
+
+```bash
+export ROMAN_ROOT="/mnt/ceph/users/$USER/roman-l3-pilot"
+ROMAN_OUTPUT=hats-only bash scripts/roman/submit_coadds.sh -p gen
+```
+
+The HATS job uses an independent environment in hats-venv (or set
+ROMAN_HATS_PYTHON), four workers by default (ROMAN_HATS_JOBS) and 64 GB.
+The MMU writer partitions the catalog spatially, adds a 10 arcsec margin,
+and validates the collection. The Roman builder checks exact source IDs and
+coordinates against HDF5 and reads the image column with LSDB. To open it:
+
+```bash
+"$(cat "$ROMAN_ROOT/hats-python-path.txt")" - <<'PY'
+import os
+import lsdb
+catalog = lsdb.open_catalog(os.path.join(os.environ["ROMAN_ROOT"], "hats", "roman_wfi"))
+print(catalog[["object_id", "ra", "dec", "n_filters", "snr_f158"]].head(5))
+PY
+```
+
+The primary table has one row per Roman candidate. The MMU `image` struct
+holds band, flux, ivar, mask, psf_fwhm and scale. The eight bands run from
+f062 through f213 in the same order as the HDF5 arrays. In HATS, **True in
+image.mask means valid**. This reverses the intermediate HDF5 invalid mask.
+Unavailable PSF FWHM values are null. The top-level image_zeropoint,
+band_present and n_visits arrays follow the image axis. Per-filter scalar
+columns include aperture_flux_f158 (nJy), snr_f158 and depth_5sigma_ab_f158,
+with analogous fields in all filters. Detection indices refer to mosaics.json
+and the original L4 catalogs in raw/. The HATS build retains HDF5, prepared
+Parquet in hats-work/parquet and the final collection. Budget additional
+space for the ingestion workspace until validation completes.
 
 The launcher reuses a compatible environment or creates one under the run root.
 It requires Python 3.11 or newer. An older venv is left in place and the launcher
@@ -23,7 +65,7 @@ uses venv-roman instead. If no compatible Python is on PATH, it uses uv to
 bootstrap Python 3.12 on shared storage. It records the interpreter in
 python-path.txt, checks Roman support in Astroquery, runs the tests, builds
 a frozen manifest on the login node and prints the L3 and L4 download volume.
-It prompts for W&B login when needed. One Slurm job runs a pool of eight CPU
+It prompts for W&B login when needed. The extraction job runs a pool of eight CPU
 workers by default. Override ROMAN_JOBS or pass sbatch options such as -t after
 the script name. To use an existing environment, install requirements-coadds.txt
 and set ROMAN_PYTHON to its absolute Python path.
