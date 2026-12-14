@@ -53,8 +53,6 @@ def prepare_batch(batch, quality, min_points):
     counts = np.diff(offsets)
     if any(not np.array_equal(np.diff(values.offsets.to_numpy()), counts) for values in lists[1:]):
         raise ValueError("Epoch lists have different lengths")
-    if not np.array_equal(batch["nepochs"].to_numpy(zero_copy_only=False), counts):
-        raise ValueError("Published nepochs differs from the number of epochs")
 
     if quality != "all":
         time, mag, error, _, flags = [values.flatten() for values in lists]
@@ -164,13 +162,22 @@ def prepare_file(run, index, input_file, expected_stat, settings, batch_rows):
         return
 
     temporary = output.with_suffix(".tmp")
-    stats = {"input_rows": 0, "output_rows": 0, "input_epochs": 0, "output_epochs": 0}
+    stats = {
+        "input_rows": 0, "output_rows": 0, "input_epochs": 0, "output_epochs": 0,
+        "input_epochs_reported": 0, "input_curves_with_count_mismatch": 0,
+    }
     try:
         with pq.ParquetFile(input_file) as parquet, pq.ParquetWriter(temporary, SCHEMA, compression="zstd") as writer:
             for batch in parquet.iter_batches(columns=INPUT_COLUMNS, batch_size=batch_rows):
                 result = prepare_batch(batch, settings["quality"], settings["min_points"])
+                # The published nepochs is retained as provenance. The delivered lists drive the cut.
+                reported = batch["nepochs"]
+                observed = pc.list_value_length(batch["lightcurve"].field("hmjd"))
+                mismatch = pc.fill_null(pc.not_equal(reported, observed), True)
                 stats["input_rows"] += batch.num_rows
-                stats["input_epochs"] += pc.sum(batch["nepochs"]).as_py() or 0
+                stats["input_epochs"] += pc.sum(observed).as_py() or 0
+                stats["input_epochs_reported"] += pc.sum(reported).as_py() or 0
+                stats["input_curves_with_count_mismatch"] += pc.sum(mismatch).as_py() or 0
                 stats["output_rows"] += result.num_rows
                 if result.num_rows:
                     stats["output_epochs"] += pc.sum(result["n_epochs"]).as_py()
@@ -183,9 +190,13 @@ def prepare_file(run, index, input_file, expected_stat, settings, batch_rows):
             temporary.replace(output)
             stats["output_stat"] = fingerprint(output)
         write_json(receipt_path, stats)
+    except Exception as error:
+        error.add_note(f"ZTF input {input_file} (plan file {index})")
+        raise
     finally:
         temporary.unlink(missing_ok=True)
-    print(f"{input_file.name}: {stats['output_rows']:,}/{stats['input_rows']:,} curves", flush=True)
+    print(f"{input_file}: {stats['output_rows']:,}/{stats['input_rows']:,} curves, "
+          f"{stats['input_curves_with_count_mismatch']:,} with an epoch count discrepancy", flush=True)
 
 
 def prepare(args):
@@ -241,7 +252,10 @@ def check_completed_collection(collection, report):
     report_path = collection / BUILD_REPORT
     if collection.is_symlink() or not (collection / "collection.properties").is_file() or not report_path.is_file():
         raise FileExistsError(f"A validated ZTF DR24 collection is required at {collection}")
-    if read_json(report_path) != report:
+    saved = read_json(report_path)
+    saved.setdefault("input_epochs_reported", saved["input_epochs"])
+    saved.setdefault("input_curves_with_count_mismatch", 0)
+    if saved != report:
         raise ValueError(f"Existing catalog differs from the prepared data: {collection}")
 
 
@@ -265,13 +279,15 @@ def build(args):
 
     with FileLock(run / "build.lock", timeout=0):
         expected = set()
-        totals = Counter()
+        totals = Counter(input_epochs_reported=0, input_curves_with_count_mismatch=0)
         for index in range(len(plan["files"])):
             output, receipt_path = paths_for(run, index)
             receipt = read_json(receipt_path)
             check_receipt(output, receipt)
             if receipt["output_rows"]:
                 expected.add(output)
+            # Earlier receipts were only written when the published and delivered lengths agreed.
+            receipt.setdefault("input_epochs_reported", receipt["input_epochs"])
             totals.update({key: value for key, value in receipt.items() if key != "output_stat"})
         if not expected or expected != set((run / "prepared").rglob("*.parquet")):
             raise ValueError("Prepared Parquet inventory is empty or differs from the receipts")

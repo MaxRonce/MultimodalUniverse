@@ -86,6 +86,27 @@ def test_shards_are_resumable_and_empty_results_are_recorded(tmp_path):
         prepare_file(tmp_path, 0, source, identity, {"quality": "clean", "min_points": 30}, batch_rows=1)
 
 
+def test_cut_uses_delivered_epochs_when_published_counts_disagree(tmp_path):
+    for folder in ("prepared", "receipts"):
+        (tmp_path / folder).mkdir()
+    batch = input_batch([curve(30), curve(29)])
+    i = batch.schema.get_field_index("nepochs")
+    batch = batch.set_column(i, batch.schema.field(i), pa.array([29, 32], type=pa.int64()))
+    source = tmp_path / "input.parquet"
+    pq.write_table(pa.Table.from_batches([batch]), source)
+
+    prepare_file(tmp_path, 0, source, fingerprint(source), {"quality": "clean", "min_points": 30}, batch_rows=1)
+    output, receipt = paths_for(tmp_path, 0)
+    kept = pq.read_table(output)
+    assert kept["objectid"].to_pylist() == [100]
+    assert kept["n_epochs_raw"].to_pylist() == [29]
+    assert kept["n_epochs"].to_pylist() == [30]
+    stats = ztf.read_json(receipt)
+    assert stats["input_epochs"] == 59
+    assert stats["input_epochs_reported"] == 61
+    assert stats["input_curves_with_count_mismatch"] == 2
+
+
 def write_primary_metadata(primary, table):
     dataset = primary / "dataset"
     dataset.mkdir(parents=True)
@@ -119,7 +140,10 @@ def test_full_build_publishes_only_after_validation(tmp_path, monkeypatch):
     settings = {"quality": "clean", "min_points": 30, "limit": None}
     ztf.write_json(run / "plan.json", {"settings": settings, "files": [{}], "total_rows": 2})
     prepare_file(run, 0, source, fingerprint(source), settings, batch_rows=1)
-    prepared, _ = paths_for(run, 0)
+    prepared, receipt = paths_for(run, 0)
+    legacy = ztf.read_json(receipt)
+    del legacy["input_epochs_reported"], legacy["input_curves_with_count_mismatch"]
+    ztf.write_json(receipt, legacy)
     args = SimpleNamespace(run=run, publish_to=destination, workers=1, debug=True)
 
     def fake_ingest(shards, output, name, **kwargs):
@@ -149,7 +173,13 @@ def test_full_build_publishes_only_after_validation(tmp_path, monkeypatch):
     monkeypatch.setattr(ztf, "verify_lsdb", lambda *args: None)
     # The native writer resumes from its retained workspace and reuses the staged Parquet.
     ztf.build(args)
-    assert ztf.read_json(collection / ztf.BUILD_REPORT)["output_rows"] == 1
+    report_path = collection / ztf.BUILD_REPORT
+    report = ztf.read_json(report_path)
+    assert report["output_rows"] == 1
+    assert report["input_epochs_reported"] == report["input_epochs"]
+    assert report["input_curves_with_count_mismatch"] == 0
     assert not (run / "hats" / ztf.CATALOG).exists()
+    del report["input_epochs_reported"], report["input_curves_with_count_mismatch"]
+    ztf.write_json(report_path, report)
     ztf.build(args)
     assert resumes == [False, True]

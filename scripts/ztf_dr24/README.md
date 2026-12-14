@@ -34,7 +34,7 @@ Les fichiers vivent dans `$ZTF_ROOT/raw/`, directement ouvrable avec `lsdb.open_
 
 ## Publier le build `clean30` dans MMU v1.6
 
-Le build retient les époques dont `catflags == 0`, le temps, la magnitude et son erreur sont finis, et `magerr > 0`. Il conserve ensuite les `objectid` qui ont au moins **30 époques restantes**. Un `objectid` correspond à une courbe native dans une bande, un champ et un quadrant. Le produit garde les mesures en HMJD et magnitudes ZTF, le compte brut `n_epochs_raw`, le compte retenu `n_epochs` et les identifiants source. [Définitions DR24](https://irsa.ipac.caltech.edu/data/ZTF/docs/releases/dr24/ztf_release_notes_dr24.pdf#page=17) · [Filtrage des époques IRSA](https://irsa.ipac.caltech.edu/data/ZTF/docs/releases/dr24/ztf_release_notes_dr24.pdf#page=10)
+Le build retient les époques dont `catflags == 0`, le temps, la magnitude et son erreur sont finis, et `magerr > 0`. Il conserve ensuite les `objectid` qui ont au moins **30 époques restantes**. Un `objectid` correspond à une courbe native dans une bande, un champ et un quadrant. Le produit garde les mesures en HMJD et magnitudes ZTF, le compteur publié `nepochs` dans `n_epochs_raw`, le compte retenu dans `n_epochs` et les identifiants source. Quand `nepochs` diffère de la longueur des listes photométriques livrées, la sélection utilise les listes alignées. [Définitions DR24](https://irsa.ipac.caltech.edu/data/ZTF/docs/releases/dr24/ztf_release_notes_dr24.pdf#page=17) · [Filtrage des époques IRSA](https://irsa.ipac.caltech.edu/data/ZTF/docs/releases/dr24/ztf_release_notes_dr24.pdf#page=10)
 
 Depuis ton checkout sur le **nœud de connexion Rusty**, prépare l’environnement puis soumets les jobs. L’inventaire du miroir, la préparation, l’ingestion et la validation s’exécutent sur les nœuds Slurm.
 
@@ -73,7 +73,7 @@ BUILD=$(cat "$RUN/build.job.id")
 tail -F "$RUN/logs/build-$BUILD.log"
 ```
 
-Le log HATS apparaît après la préparation. Après `COMPLETED` et `0:0` pour le dernier job, le rapport final est dans `$MMU_ROOT/MMU_ZTF_DR24_LightCurves/ztf-dr24-build.json`. Les clés `input_rows`, `output_rows`, `input_epochs`, `output_epochs` et `settings` donnent les effectifs du build et la sélection réellement appliquée.
+Le log HATS apparaît après la préparation. Après `COMPLETED` et `0:0` pour le dernier job, le rapport final est dans `$MMU_ROOT/MMU_ZTF_DR24_LightCurves/ztf-dr24-build.json`. Les clés `input_rows`, `output_rows`, `input_epochs`, `output_epochs` et `settings` donnent les effectifs du build et la sélection appliquée. `input_epochs` compte les mesures effectivement livrées. `input_epochs_reported` additionne les `nepochs` publiés et `input_curves_with_count_mismatch` compte les divergences.
 
 ### Reprendre un job interrompu
 
