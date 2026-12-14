@@ -11,12 +11,10 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 import requests
-from bs4 import BeautifulSoup
-from astroquery.mast import MastMissions
 
 RDOX = "https://roman-docs.stsci.edu/roman-news-hub/roman-commissioning-datasets"
 BANDS = ("F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213")
-PRESETS = {"galaxy-fields": "ADFGHIO", "all-curated": "ABCDEFGHIJKLMNOPQR", "cosmos": "G"}
+PRESETS = {"galaxy-fields": "ADFGHIO", "all-curated": "ABCDEFGHIJKLMNOPQR", "cosmos": "G", "abell3128": "F"}
 FILE = re.compile(r"r(\d{19})_\d+_wfi\d+_(f\d{3})_cal\.asdf", re.I)
 
 
@@ -27,6 +25,7 @@ def get_text(url):
 
 
 def visit_lists(preset):
+    from bs4 import BeautifulSoup
     page = BeautifulSoup(get_text(RDOX), "html.parser")
     visits = {}
     for code in PRESETS[preset]:
@@ -42,6 +41,8 @@ def visit_lists(preset):
                 raise ValueError(f"Invalid visit identifier in {name}: {visit}")
             if row["exposure_type"].strip() != "WFI_IMAGE":
                 continue
+            if preset == "abell3128" and not visit.startswith("01061"):
+                continue
             if preset == "galaxy-fields" and code == "F" and visit.startswith("01059"):
                 continue  # Gum 31 is a Galactic nebula.
             visits[visit] = (code, row["start_utc"][:10])
@@ -49,6 +50,7 @@ def visit_lists(preset):
 
 
 def plan(root, preset, pilot=0):
+    from astroquery.mast import MastMissions
     visits = visit_lists(preset)
     api = MastMissions(mission="roman_wfi")
     names = set(map(str, api.get_column_list()["name"]))
@@ -115,6 +117,7 @@ def fetch(row, raw):
     dest = raw/row["name"]
     if dest.is_file() and dest.stat().st_size == row["size"]:
         return dest
+    from astroquery.mast import MastMissions
     api = MastMissions(mission="roman_wfi")
     for attempt in range(3):
         try:
@@ -123,9 +126,10 @@ def fetch(row, raw):
                 status, _, _ = api.download_file(row["uri"], local_path=str(path))
                 if status != "COMPLETE" or path.stat().st_size != row["size"]:
                     raise IOError(f"Incomplete product: {dest.name}")
+                magic = b"PAR1" if dest.suffix.lower() == ".parquet" else b"#ASDF"
                 with path.open("rb") as f:
-                    if f.read(5) != b"#ASDF":
-                        raise ValueError(f"Invalid ASDF header: {dest.name}")
+                    if f.read(len(magic)) != magic:
+                        raise ValueError(f"Invalid product header: {dest.name}")
                 os.replace(path, dest)
             return dest
         except Exception:

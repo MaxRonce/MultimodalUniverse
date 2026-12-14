@@ -1,6 +1,105 @@
 # Roman WFI imaging for the Multimodal Universe
 
-## Automatic galaxy dataset on Rusty
+## Start from Roman coadds on Rusty
+
+Use Python 3.12 and a shared volume. From the repository root, this runs a
+pilot on two Abell 3128 skycells, keeping all their available visits and filters.
+
+```bash
+export ROMAN_ROOT="/mnt/ceph/users/$USER/roman-l3-abell-pilot"
+ROMAN_PRESET=abell3128 ROMAN_PILOT=2 bash scripts/roman/submit_coadds.sh -p gen
+```
+
+For all recommended commissioning imaging with prompt skycell products:
+
+```bash
+export ROMAN_ROOT="/mnt/ceph/users/$USER/roman-l3-full"
+bash scripts/roman/submit_coadds.sh -p gen
+```
+
+The launcher creates a virtual environment under the run root, tests it, builds
+a frozen manifest on the login node and prints the L3 and L4 download volume.
+It prompts for W&B login when needed. One Slurm job runs a pool of eight CPU
+workers by default. Override ROMAN_JOBS or pass sbatch options such as -t after
+the script name. To use an existing environment, install requirements-coadds.txt
+and set ROMAN_PYTHON to its absolute Python path.
+
+- Use ROMAN_PLAN_ONLY=1 to inspect inventory and bytes before submitting. The
+  estimate excludes projected intermediates (about 205 kB per appearance) and
+  MMU files (1.84 MB per candidate for the eight uncompressed image, mask and
+  ivar planes). Downloaded files are cached. Choose a different root for each
+  preset, pilot size or code revision. Resubmitting with the same configuration
+  reuses complete products, parent sample, projected files, index and MMU shards.
+- Presets are all-curated (default), galaxy-fields, cosmos and abell3128.
+  ROMAN_PILOT counts whole skycells, favoring cells with more catalog bands.
+  Zero means unlimited. The manifest lists visits without a selected coadd.
+- Workers need HTTPS access to MAST and W&B for online runs. If compute nodes
+  are offline, run the launcher with ROMAN_PREFETCH=1 WANDB_MODE=offline on
+  a networked node. This downloads all selected inputs before sbatch. Upload
+  the log later with `"$ROMAN_ROOT/venv/bin/wandb" sync "$(cat "$ROMAN_ROOT/tracking.txt")"`.
+  WANDB_MODE=disabled produces local reports only.
+- Follow `squeue -u "$USER"` and `$ROMAN_ROOT/logs/coadds-<jobid>.log`.
+  tracking.txt contains the W&B run URL or offline path. WANDB_PROJECT defaults
+  to mmu-roman. Set WANDB_ENTITY for a specific team. There is one run per
+  invocation. The first valid single-visit images appear during projection.
+  As MMU shards finish, the run logs cumulative counts, previews, then a final
+  selection plot, threshold table and gallery stratified by aperture S/N.
+
+### Roman selection, images and QA
+
+The pipeline retrieves visit-level `_coadd.asdf` and corresponding
+`_cat.parquet` files through MAST. It selects detections flagged is_extended
+in at least one Roman L4 catalog, with no external match or S/N requirement.
+Candidates can include blends, stellar contaminants and artifacts, especially
+in crowded commissioning fields. Compact galaxies can be missed. Matching
+uses a 0.15 arcsec radius around a fixed anchor, preferring clean image_flags
+then higher Kron S/N. Each catalog can contribute once per group. Astrometric
+offsets and close pairs can still produce splits or merges. The integer part
+of each Roman ID indexes parents.npy within the frozen run. detection_file
+indexes mosaics.json rows and detection_row locates the zero-based L4 row.
+
+Each selected position is sampled in every overlapping L3, including bands
+without a catalog detection. MMU HDF5 shards in mmu/healpix=*/ use nested
+nside 16. The output is north-up ICRS TAN, CRPIX=(80.5,80.5), 160 × 160 at
+0.055 arcsec/pixel, centered at (ra,dec). image_array is nJy/pixel, with
+image_zeropoint=31.4 AB and image_scale in arcsec/pixel. L3 data and err in
+MJy/sr receive the output solid angle conversion. Bilinear interpolation uses
+squared coefficients for diagonal variance. Positive finite L3 weight defines
+support. Per pixel and filter, overlapping tiles from the same visit contribute
+only the sample with the largest ivar. Distinct visits are inverse-variance
+combined. image_ivar (nJy^-2) omits interpixel covariance. A usable central
+pixel among the four nearest defines band_present. Missing planes have zero
+flux, zero ivar and image_mask=True. One present filter suffices. n_visits
+counts visits with support anywhere on a retained plane. index.sqlite records
+all contributing or overlapping projected cutouts.
+
+For each covered band the local aperture flux uses a 0.4 arcsec radius and
+subtracts a median background at 2.4–2.8 arcsec. The exported images keep
+the L3 background. A grid of nonoverlapping apertures outside 1.6 arcsec
+estimates local sky noise from 1.4826 times the MAD of their flux sums.
+The 5σ aperture depth is 31.4 − 2.5 log10(5 σ_sky / nJy). For S/N, add
+the positive excess of the central formal variance over the median off-source
+variance to the empirical sky variance. Invalid apertures, insufficient
+annulus coverage, fewer than 20 usable comparison apertures or degenerate
+scatter give unavailable metrics. These estimates include local structure,
+correlated noise and potential confusion. They are aperture diagnostics,
+without PSF aperture corrections or a completeness model.
+
+- summary.json reports candidate counts, band coverage and compressed HDF5 bytes.
+- counts.csv gives cumulative counts by band and for any band. A blank threshold
+  is unrestricted. A joint cut requires **both** conditions in the same band.
+  Each candidate counts once in the any row. Example: `any,10,26.0`.
+- metrics/*.parquet contains per-object measurements for custom thresholds.
+  counts.png and gallery/*.png reproduce the selection plot and sample panels.
+  RGB maps the longest, middle and shortest available wavelengths to red, green
+  and blue, with the channels identified on each panel. Two bands use a mean
+  green channel and one band is shown in grayscale.
+
+[Commissioning products](https://roman-docs.stsci.edu/roman-news-hub/roman-commissioning-datasets)
+· [WFI data levels](https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products)
+· [Roman skycells](https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products/skymap-tessellation)
+
+## Alternative L2 workflow with Legacy Surveys positions
 
 Run on the login node with Python 3.12, Slurm and a shared writable data volume:
 

@@ -10,11 +10,11 @@ RAD = np.deg2rad(SCALE/3600)
 AREA = RAD**2 / (1 + RAD**2*((XX-79.5)**2 + (YY-79.5)**2))**1.5
 
 
-def sky_grid(ra, dec):
+def sky_grid(ra, dec, scale=SCALE):
     w = WCS(naxis=2)
     w.wcs.crval = [ra, dec]
     w.wcs.crpix = [80.5, 80.5]
-    w.wcs.cdelt = [-SCALE/3600, SCALE/3600]
+    w.wcs.cdelt = [-scale/3600, scale/3600]
     w.wcs.ctype = ["RA---TAN","DEC--TAN"]
     return w.pixel_to_world_values(XX, YY)
 
