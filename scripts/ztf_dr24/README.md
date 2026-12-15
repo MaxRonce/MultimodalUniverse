@@ -56,7 +56,7 @@ Depuis ton checkout sur le **nœud de connexion Rusty**, prépare l’environnem
 )
 ```
 
-La soumission lance trois étapes sur `genx` par défaut. Le plan inventorie le catalogue principal et répartit les Parquet source par taille. La préparation utilise un tableau de **128 tâches, 8 simultanées**, avec des reçus persistants par fichier. Dès que l’ensemble du tableau réussit, l’ingestion HATS démarre sur une allocation de **16 CPU et 128 Gio**, avec **12 workers Dask**. Elle écrit les Parquet ZSTD et une marge de 10″. `ZTF_PREP_CONCURRENCY` règle le nombre de tâches simultanées, et `ZTF_SLURM_PARTITION` permet de choisir une autre partition. [Dépendances Slurm pour les tableaux](https://slurm.schedmd.com/job_array.html#dependencies) · [Ingestion MMU](../../docs/hats_integration.md)
+La soumission lance trois étapes sur `genx` par défaut. Le plan inventorie le catalogue principal et répartit les Parquet source par taille. La préparation utilise un tableau de **128 tâches, 8 simultanées**, avec des reçus persistants par fichier. Dès que l’ensemble du tableau réussit, l’ingestion HATS démarre sur une allocation de **8 CPU et 128 Gio**, avec **8 workers Dask**. Elle écrit les Parquet ZSTD et une marge de 10″. `ZTF_PREP_CONCURRENCY` règle la concurrence de préparation, `ZTF_HATS_WORKERS` et `ZTF_HATS_MEMORY` règlent les ressources de l’ingestion, et `ZTF_SLURM_PARTITION` permet de choisir la partition Slurm. [Dépendances Slurm pour les tableaux](https://slurm.schedmd.com/job_array.html#dependencies) · [Ingestion MMU](../../docs/hats_integration.md)
 
 Les Parquet préparés, les reçus, les logs et le scratch restent dans `$ZTF_ROOT/runs/mmu-v1.6-clean30/`. Prévois sur Ceph l’espace pour ces fichiers et le HATS en plus du miroir source. Le build vérifie les effectifs d’entrée, les nombres de courbes et d’époques en sortie, le minimum de 30 points et une lecture LSDB. Il déplace ensuite atomiquement la collection validée vers **`$MMU_ROOT/MMU_ZTF_DR24_LightCurves/`** sur le même système de fichiers.
 
@@ -83,7 +83,7 @@ Si le plan ou le tableau échoue, attends que les jobs du run soient terminés, 
 bash scripts/ztf_dr24/submit_rusty.sh "$ZTF_ROOT" "$MMU_ROOT" build-only
 ```
 
-L’ingestion réutilise son checkpoint quand il existe. La soumission refuse un second job actif pour ce run et la publication protège toute collection déjà présente à la destination.
+L’ingestion réutilise son checkpoint quand il existe. Le nombre de workers et la mémoire peuvent changer entre deux tentatives. La taille des partitions, le schéma et les entrées préparées doivent rester identiques. Le writer borne à 16 le nombre de tâches de fichiers en cours et affiche leur progression dans le log. Si le log se termine par un décompte de réductions incomplètes, cherche plus haut la première exception du worker Dask. La soumission refuse un second job actif pour ce run et la publication protège toute collection déjà présente à la destination.
 
 ## Choisir une sélection pour un pilote
 

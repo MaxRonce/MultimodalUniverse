@@ -329,15 +329,15 @@ def _run_pipeline(arguments, client, n_workers, debug, *, sparse_mapping=False):
                     mapper = SparseMappingClient(active)
                 pipeline_with_client(arguments, mapper if mapper is not None else active)
                 if mapper is not None:
-                    mapper.finish_mapping()
+                    mapper.finish()
                 completed = True
             except BaseException as exc:
                 pipeline_error = exc
                 if mapper is not None:
                     try:
-                        mapper.cancel_mapping()
+                        mapper.cancel_pending()
                     except Exception:
-                        LOGGER.warning("Could not cancel pending HATS mapping tasks", exc_info=True)
+                        LOGGER.warning("Could not cancel pending HATS tasks", exc_info=True)
                 raise
     except BaseException as exc:
         if pipeline_error is not None:

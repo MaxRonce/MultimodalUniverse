@@ -19,10 +19,16 @@ target="$mmu_root/MMU_ZTF_DR24_LightCurves"
 logs="$run/logs"
 partition=${ZTF_SLURM_PARTITION:-genx}
 concurrency=${ZTF_PREP_CONCURRENCY:-8}
+build_workers=${ZTF_HATS_WORKERS:-8}
+build_memory=${ZTF_HATS_MEMORY:-128G}
 shards=128
 
 if [[ ! "$concurrency" =~ ^[1-9][0-9]{0,2}$ ]] || (( concurrency > shards )); then
     printf 'ZTF_PREP_CONCURRENCY must be between 1 and %s\n' "$shards" >&2
+    exit 2
+fi
+if [[ ! "$build_workers" =~ ^[1-9][0-9]*$ ]]; then
+    echo 'ZTF_HATS_WORKERS must be a positive integer' >&2
     exit 2
 fi
 if [[ ! -s "$root/download-complete.txt" ]]; then
@@ -95,6 +101,7 @@ elif [[ ! -s "$run/plan.json" || ! -d "$run/receipts" ]]; then
 fi
 
 build=$(submit build --job-name=ztf-clean30-hats "${dependency[@]}" \
-    --cpus-per-task=16 --mem=128G --time=2-00:00:00 --output="$logs/build-%j.log" \
-    "$runner" build --run "$run" --workers 12 --publish-to "$mmu_root")
+    --cpus-per-task="$build_workers" --mem="$build_memory" --time=2-00:00:00 \
+    --output="$logs/build-%j.log" "$runner" build --run "$run" \
+    --workers "$build_workers" --publish-to "$mmu_root")
 printf 'Build: %s\nWork: %s\nCollection: %s\n' "$build" "$run" "$target"

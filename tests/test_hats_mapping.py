@@ -8,6 +8,7 @@ import pytest
 from hats.pixel_math.sparse_histogram import SparseHistogram
 from hats_import.catalog import map_reduce
 from hats_import.catalog.resume_plan import ResumePlan
+from hats_import.margin_cache import margin_cache_map_reduce as margin
 
 from mmu import hats_import
 from mmu._hats_mapping import SparseMappingClient, _map_sparse
@@ -50,27 +51,70 @@ def test_sparse_checkpoint_matches_native(tmp_path, ras, decs):
 
 
 def test_mapping_backpressure_and_file_side_effects(tmp_path):
-    active = []
     peaks = []
 
     class Future:
+        status = "finished"
+
+        def add_done_callback(self, callback):
+            callback(self)
+
         def result(self):
-            active.remove(self)
             return str(tmp_path / "checkpoint.npz"), 3, 0
 
     class Client:
         def submit(self, func, *args, **kwargs):
             assert func is _map_sparse
             assert kwargs["pure"] is False
-            future = Future()
-            active.append(future)
-            peaks.append(len(active))
-            return future
+            peaks.append(len(client.pending) + 1)
+            return Future()
 
     np.savez(tmp_path / "checkpoint.npz", indexes=[], counts=[], order=3)
     client = SparseMappingClient(Client(), max_in_flight=4)
     for _ in range(10):
         client.submit(map_reduce.map_to_pixels)
     assert max(peaks) == 4
-    client.finish_mapping()
-    assert not active
+    client.finish()
+    assert not client.pending
+    assert client.completed == 10
+
+
+@pytest.mark.parametrize("task", [
+    map_reduce.split_pixels, map_reduce.reduce_pixel_shards,
+    margin.map_pixel_shards, margin.reduce_margin_shards,
+])
+def test_file_tasks_bound_queue_and_propagate_cancellation(task):
+    class Future:
+        def add_done_callback(self, callback):
+            self.callback = callback
+
+        def complete(self, status):
+            self.status = status
+            self.callback(self)
+
+        def result(self):
+            raise RuntimeError("cancelled by scheduler")
+
+    class Client:
+        def submit(self, func, *args, **kwargs):
+            assert func is task
+            assert kwargs["pure"] is False
+            assert len(client.pending) < 2
+            return Future()
+
+        def cancel(self, futures):
+            self.cancelled = futures
+
+    client = SparseMappingClient(Client(), max_in_flight=2)
+    slow = client.submit(task)
+    fast = client.submit(task)
+    fast.complete("finished")
+    other = client.submit(task)
+    assert client.pending == {slow, other}
+    assert client.completed == 1
+    other.complete("cancelled")
+    with pytest.raises(RuntimeError, match="cancelled by scheduler"):
+        client.submit(task)
+    client.cancel_pending()
+    assert client.client.cancelled == [slow]
+    assert not client.pending
