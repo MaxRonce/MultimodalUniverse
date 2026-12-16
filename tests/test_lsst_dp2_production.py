@@ -38,6 +38,30 @@ def test_cuts_and_counts():
             prod.validate_batch(t, {(1, 3): 2})
 
 
+def test_boundary_requires_exact_tap_recheck(monkeypatch):
+    t = catalog()
+    t["i_cModelMag"][0] = 22.0
+    t["griz_model_extendedness"][1] = 0.79999995
+    group = {(1, 3): 2}
+
+    def query(service, sql, *args):
+        assert prod.CUT in sql and "objectId IN (1, 2)" in sql
+        return Table({"objectId": [2, 1]})
+
+    monkeypatch.setattr(prod, "run_async_query", query)
+    ids = prod.validate_batch(t, group, service=object())
+    assert ids == [1, 2]
+    prod.validate_batch(t, group, confirmed=ids)
+    with pytest.raises(ValueError, match="Unconfirmed"):
+        prod.validate_batch(t, group, confirmed=[1])
+    monkeypatch.setattr(prod, "run_async_query", lambda *a: Table({"objectId": [1]}))
+    with pytest.raises(ValueError, match="did not confirm"):
+        prod.validate_batch(t, group, service=object())
+    t["i_cModelMag"][0] = 22.1
+    with pytest.raises(ValueError, match="selection mismatch"):
+        prod.validate_batch(t, group, service=object())
+
+
 def test_freeze(tmp_path, monkeypatch):
     raw = tmp_path / "raw"
     root = tmp_path / "prod"
@@ -103,7 +127,9 @@ def test_batching():
 @pytest.mark.parametrize("size", [1, 16, 32, 64, 512])
 def test_shards_assigned_exactly_once(size):
     for n in (3, 512, 1031):
-        assigned = [i for task in range(size) for i in prod.shard_indices(n, task, size)]
+        assigned = [
+            i for task in range(size) for i in prod.shard_indices(n, task, size)
+        ]
         assert sorted(assigned) == list(range(n))
     with pytest.raises(ValueError):
         prod.shard_indices(10, size, size)

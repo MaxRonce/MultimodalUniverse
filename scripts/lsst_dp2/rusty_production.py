@@ -132,7 +132,7 @@ def batches(ready):
         yield group
 
 
-def validate_batch(tab, group):
+def validate_batch(tab, group, *, service=None, confirmed=()):
     columns = validate_catalog(tab)
     required = [columns[k] for k in ("object_id", "tract", "patch", "ra", "dec")]
     required += ["i_cModelMag", "i_extendedness", "griz_model_extendedness"]
@@ -143,12 +143,6 @@ def validate_batch(tab, group):
         raise ValueError(
             "Null or nonfinite identifiers, coordinates or selection fields"
         )
-    if not np.all(
-        (tab["i_cModelMag"] < 22)
-        & (tab["i_extendedness"] == 1)
-        & (tab["griz_model_extendedness"] >= 0.8)
-    ):
-        raise ValueError("TAP selection mismatch")
     found = Counter(
         zip(
             map(int, tab[columns["tract"]]),
@@ -158,6 +152,39 @@ def validate_batch(tab, group):
     )
     if found != group or len(np.unique(tab[columns["object_id"]])) != len(tab):
         raise ValueError("Patch counts or object IDs inconsistent with TAP inventory")
+
+    # TAP may serialize a value just inside a cut as the boundary itself.
+    # Only an independent server-side selection can authorize these IDs.
+    mag, ext, griz = (np.asarray(tab[c], dtype=np.float64) for c in required[-3:])
+    bad = np.flatnonzero((mag >= 22) | (ext != 1) | (griz < 0.8))
+    ids = [int(tab[columns["object_id"]][i]) for i in bad]
+    if not ids:
+        if confirmed:
+            raise ValueError("Boundary IDs changed after Parquet round trip")
+        return []
+    examples = [
+        (obj, mag[i].item(), ext[i].item(), griz[i].item())
+        for obj, i in zip(ids[:5], bad[:5], strict=True)
+    ]
+    detail = f"{len(ids)} mismatches (objectId, mag, ext, griz): {examples}"
+    if np.any((mag[bad] > 22.00001) | (ext[bad] != 1) | (griz[bad] < 0.799999)):
+        raise ValueError(f"TAP selection mismatch: {detail}")
+    if service is None:
+        if sorted(ids) != sorted(confirmed):
+            raise ValueError(f"Unconfirmed TAP selection mismatch: {detail}")
+        return ids
+    print(f"Rechecking TAP boundary: {detail}", flush=True)
+    for start in range(0, len(ids), 200):
+        subset = ids[start : start + 200]
+        query = (
+            f"SELECT objectId FROM dp2.Object AS obj WHERE {patch_predicate(list(group))} "
+            f"AND ({CUT}) AND objectId IN ({', '.join(map(str, subset))})"
+        )
+        result = run_async_query(service, query, len(subset) + 1, 6, 10)
+        if sorted(map(int, result["objectId"])) != sorted(subset):
+            raise ValueError(f"TAP did not confirm boundary IDs: {detail}")
+    print(f"TAP confirmed {len(ids)} boundary IDs", flush=True)
+    return ids
 
 
 def freeze(root, service, summary, ready, mirrors):
@@ -201,18 +228,21 @@ def freeze(root, service, summary, ready, mirrors):
                 raise ValueError(
                     f"TAP response missing requested columns: {sorted(missing)}"
                 )
-            validate_batch(tab, group)
+            confirmed = validate_batch(tab, group, service=service)
             with tempfile.TemporaryDirectory(dir=root) as tmp:
                 folder = Path(tmp) / "batch"
                 folder.mkdir()
                 write_catalog(tab, str(folder / "objects.parquet"))
                 offline._write_manifest(folder / "manifest.sqlite", rows)
                 (folder / "query.adql").write_text(query)
-                validate_batch(read_catalog(folder / "objects.parquet"), group)
+                validate_batch(
+                    read_catalog(folder / "objects.parquet"), group, confirmed=confirmed
+                )
                 offline._write_json(
                     folder / "receipt.json",
                     {
                         "index": idx,
+                        "tap_confirmed_boundary_ids": confirmed,
                         "objects": len(tab),
                         "patches": len(group),
                         "catalog_sha256": sha256_file(folder / "objects.parquet"),
