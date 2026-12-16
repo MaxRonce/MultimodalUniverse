@@ -59,13 +59,6 @@ def select_columns(available: set[str]) -> list[str]:
                 f"{band}_psfFluxErr",
                 f"{band}_cModelFlux",
                 f"{band}_cModelFluxErr",
-                f"{band}_ixx",
-                f"{band}_iyy",
-                f"{band}_ixy",
-                f"{band}_ixxPSF",
-                f"{band}_iyyPSF",
-                f"{band}_ixyPSF",
-                f"{band}_pixelFlags_inexact_psfCenter",
             ]
         )
     return [name for name in wanted if name in available]

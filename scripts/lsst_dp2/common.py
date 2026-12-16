@@ -31,25 +31,62 @@ DEFAULT_REJECT_MASK_PLANES = (
     "UNMASKEDNAN",
 )
 
-# DP2 measurements needed to reproduce galaxy selections after image ingestion.
+# Keep Rubin's native measurements, including the uncorrected DP2 radii.
 SELECTION_FLOAT_COLUMNS = (
     "i_cModelMag",
     "i_cModelMagErr",
-    "i_extendedness",
-    "i_sizeExtendedness",
+    "ebv",
     "griz_model_extendedness",
+    "sersic_theta",
+    "sersic_indexErr",
+    "sersic_reff_x",
+    "sersic_reff_xErr",
+    "sersic_reff_y",
+    "sersic_reff_yErr",
+    "sersic_rho",
+    "sersic_rhoErr",
+    "sersic_raErr",
+    "sersic_decErr",
     "sersic_reff_major",
     "sersic_reff_minor",
     "sersic_index",
     "sersic_chi2_reduced",
     "i_deblend_fluxOverlapFraction",
+) + tuple(
+    f"{band}_{suffix}"
+    for band in BANDS
+    for suffix in (
+        "ixx",
+        "iyy",
+        "ixy",
+        "ixxPSF",
+        "iyyPSF",
+        "ixyPSF",
+        "extendedness",
+        "sizeExtendedness",
+        "model_extendedness",
+        "sersicFlux",
+        "sersicFluxErr",
+    )
 )
 SELECTION_FLAG_COLUMNS = (
-    "i_extendedness_flag",
-    "i_sizeExtendedness_flag",
-    "i_cModel_flag",
     "sersic_no_data_flag",
     "sersic_unknown_flag",
+) + tuple(
+    f"{band}_{suffix}"
+    for band in BANDS
+    for suffix in (
+        "extendedness_flag",
+        "sizeExtendedness_flag",
+        "cModel_flag",
+        "psfFlux_flag",
+        "psfFlux_flag_apCorr",
+        "psfFlux_flag_edge",
+        "psfFlux_flag_noGoodPixels",
+        "i_flag",
+        "iPSF_flag",
+        "pixelFlags_inexact_psfCenter",
+    )
 )
 SELECTION_COLUMNS = SELECTION_FLOAT_COLUMNS + SELECTION_FLAG_COLUMNS
 

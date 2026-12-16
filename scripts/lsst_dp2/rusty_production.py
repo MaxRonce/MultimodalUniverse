@@ -13,7 +13,13 @@ import numpy as np
 from filelock import FileLock
 
 from scripts.lsst_dp2 import offline_cutouts as offline
-from scripts.lsst_dp2.common import BANDS, read_catalog, sha256_file, validate_catalog
+from scripts.lsst_dp2.common import (
+    BANDS,
+    SELECTION_COLUMNS,
+    read_catalog,
+    sha256_file,
+    validate_catalog,
+)
 from scripts.lsst_dp2.query_catalog import (
     DEFAULT_TAP_URL,
     _authenticated_tap,
@@ -22,6 +28,7 @@ from scripts.lsst_dp2.query_catalog import (
     write_catalog,
 )
 from scripts.lsst_dp2.query_dense_patch_catalog import patch_predicate, run_async_query
+from scripts.lsst_dp2.schema import OUTPUT_SCHEMA_VERSION, PHOTOMETRY_SUFFIXES
 
 CUT = "i_cModelMag < 22 AND i_extendedness = 1 AND griz_model_extendedness >= 0.8"
 EXPECTED = 43174091
@@ -155,19 +162,23 @@ def validate_batch(tab, group):
 
 def freeze(root, service, summary, ready, mirrors):
     columns = select_columns(discover_columns(service))
-    required = {
-        f"{b}_{field}"
-        for b in BANDS
-        for field in ("psfFlux", "psfFluxErr", "cModelFlux", "cModelFluxErr")
-    }
+    required = {f"{b}_{field}" for b in BANDS for field in PHOTOMETRY_SUFFIXES}
     if not required.issubset(columns):
         raise ValueError(f"Missing photometry: {required - set(columns)}")
+    scalars = {
+        "schema_version": OUTPUT_SCHEMA_VERSION,
+        "tap_columns": columns,
+        "missing_optional": sorted(set(SELECTION_COLUMNS) - set(columns)),
+    }
+    offline._write_json(root / "scalars.json", scalars)
+    print("Scalar schema:", json.dumps(scalars), flush=True)
     groups = list(batches(ready))
     staging = root / "staging"
     staging.mkdir(exist_ok=True)
     plan = dict(
         summary,
         version=1,
+        scalars=scalars,
         software=offline._software(),
         bands=list(BANDS),
         image_shape=[6, 160, 160],
@@ -186,6 +197,10 @@ def freeze(root, service, summary, ready, mirrors):
                 flush=True,
             )
             tab = run_async_query(service, query, sum(group.values()) + 1, 6, 10)
+            if missing := set(columns) - set(tab.colnames):
+                raise ValueError(
+                    f"TAP response missing requested columns: {sorted(missing)}"
+                )
             validate_batch(tab, group)
             with tempfile.TemporaryDirectory(dir=root) as tmp:
                 folder = Path(tmp) / "batch"

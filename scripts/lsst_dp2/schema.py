@@ -15,7 +15,7 @@ from scripts.lsst_dp2.common import (
 )
 
 PHOTOMETRY_SUFFIXES = ("psfFlux", "psfFluxErr", "cModelFlux", "cModelFluxErr")
-OUTPUT_SCHEMA_VERSION = 6
+OUTPUT_SCHEMA_VERSION = 7
 
 
 def _nested_column(

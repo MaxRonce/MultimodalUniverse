@@ -4,6 +4,29 @@ This pipeline builds an MMU HATS image catalog from Rubin LSST DP2
 `deep_coadd` products. It mirrors each useful complete `(tract, patch, band)`
 FITS once, then extracts all source cutouts locally.
 
+### Rusty i<22 production (output schema 7)
+
+The selection is `i_cModelMag < 22 AND i_extendedness = 1 AND
+griz_model_extendedness >= 0.8`. No size, fit quality or S/N filter is added.
+The inventory counts sources only; it can be reused before starting a fresh
+prepare stage. Do not mix staged inputs from different schemas.
+Prepare records TAP columns and unavailable optional fields in
+`scalars.json` and `inputs/plan.json`. Missing optional columns become null;
+individual measurements may also be masked or nonfinite.
+
+Alongside the 24 required flux/error fields, the builder exports per-band
+object and PSF second moments (pixel squared), extendedness measures, shape
+and photometry flags, and Sersic fluxes/errors (nJy). It preserves `ebv`
+(SFD E(B-V) in mag, not per-band extinction), without dereddening.
+Sersic fields include theta, index/error, x/y radii and errors (pixels),
+rho/error and centroid errors (degrees). Do not interpret x/y errors as
+major/minor-axis errors. No theta uncertainty is inferred.
+
+The [Rubin DP2 schema](https://sdm-schemas.lsst.io/dp2.html) documents a
+factor of 2 ln(2) affecting the reported Sersic radii. Values are preserved
+as supplied, including major/minor radii in arcsec. Check the release notes
+before applying any correction in analysis.
+
 The implementation is split by responsibility:
 
 - `query_catalog.py`: authenticated DP2 Object TAP query;

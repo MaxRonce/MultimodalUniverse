@@ -66,22 +66,20 @@ def test_freeze(tmp_path, monkeypatch):
         offline._write_manifest(db, rows if i == 0 else [])
     monkeypatch.setattr(prod, "EXPECTED", 3)
     inv = Table({"tract": [1, 2], "patch": [3, 4], "n_objects": [2, 1]})
+    sample = catalog()
+    sample["ebv"] = [0.02, 0.1]
+    for b in prod.BANDS:
+        for f in prod.PHOTOMETRY_SUFFIXES:
+            sample[f"{b}_{f}"] = [1.0, 2.0]
     monkeypatch.setattr(
         prod,
         "run_async_query",
-        lambda s, q, *a: inv if q == prod.INVENTORY else catalog(),
+        lambda s, q, *a: inv if q == prod.INVENTORY else sample,
     )
     monkeypatch.setattr(
         prod,
         "discover_columns",
-        lambda s: (
-            set(catalog().colnames)
-            | {
-                f"{b}_{f}"
-                for b in prod.BANDS
-                for f in ("psfFlux", "psfFluxErr", "cModelFlux", "cModelFluxErr")
-            }
-        ),
+        lambda s: set(sample.colnames),
     )
     summary, ready, mirrors = prod.inventory(raw, root, None)
     assert summary["excluded_objects"] == 1
@@ -89,6 +87,9 @@ def test_freeze(tmp_path, monkeypatch):
     prod.freeze(root, None, summary, ready, mirrors)
     plan = offline.load_plan(root)
     assert plan["objects"] == 2
+    assert "ebv" in plan["scalars"]["tap_columns"]
+    assert "sersic_theta" in plan["scalars"]["missing_optional"]
+    assert len(prod.SELECTION_COLUMNS) == len(set(prod.SELECTION_COLUMNS))
     offline._shard_inputs(root, plan["shards"][0])
 
 

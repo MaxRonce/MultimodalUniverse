@@ -111,6 +111,12 @@ def _catalog(path: Path) -> Table:
         "sersic_reff_major": np.array([0.8, 0.2], dtype=np.float32),
         "sersic_reff_minor": np.array([0.5, 0.1], dtype=np.float32),
         "sersic_index": np.array([2.0, 1.0], dtype=np.float32),
+        "sersic_theta": [0.7, 0.3],
+        "sersic_indexErr": [0.1, 0.2],
+        "ebv": [0.02, 0.03],
+        "g_ixy": [-0.5, 0.5],
+        "y_extendedness": [1.0, 0.0],
+        "z_psfFlux_flag": [False, True],
         "sersic_chi2_reduced": np.array([1.1, 1.2], dtype=np.float32),
         "i_deblend_fluxOverlapFraction": np.array([0.1, 0.0], dtype=np.float32),
         "i_extendedness_flag": np.array([False, False]),
@@ -558,6 +564,17 @@ def test_end_to_end_parquet_and_hats(tmp_path):
     assert table.column("i_cModelMag")[0].as_py() == pytest.approx(21.5)
     assert table.column("griz_model_extendedness")[0].as_py() == pytest.approx(0.95)
     assert table.column("sersic_reff_major")[0].as_py() == pytest.approx(0.8)
+    for name, value in {
+        "sersic_theta": 0.7,
+        "sersic_indexErr": 0.1,
+        "ebv": 0.02,
+        "g_ixy": -0.5,
+        "r_iyyPSF": 6.0,
+        "y_extendedness": 1.0,
+    }.items():
+        assert table[name][0].as_py() == pytest.approx(value)
+    assert table["z_psfFlux_flag"][0].as_py() is False
+    assert table["u_psfFlux_flag"][0].as_py() is None
     assert table.column("dp2_region")[0].as_py() == "TEST"
     assert list(output.rglob("hats.properties"))
     assert (
