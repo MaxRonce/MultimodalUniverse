@@ -243,6 +243,12 @@ def freeze(root, service, summary, ready, mirrors):
     print(f"READY: {len(groups)} shards; {plan['objects']:,} objects", flush=True)
 
 
+def shard_indices(n, task, size):
+    if not 0 <= task < size:
+        raise ValueError("Invalid production array index or size")
+    return range(task, n, size)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=["inventory", "prepare", "extract", "gather"])
@@ -278,7 +284,11 @@ def main():
             freeze(root, service, summary, ready, mirrors)
     elif args.stage == "extract":
         n = len(offline.load_plan(root)["shards"])
-        for idx in range(int(os.environ["SLURM_ARRAY_TASK_ID"]), n, 512):
+        task = int(os.environ["SLURM_ARRAY_TASK_ID"])
+        size = int(os.environ["DP2_ARRAY_SIZE"])
+        if int(os.environ["SLURM_ARRAY_TASK_COUNT"]) != size:
+            raise ValueError("Slurm array size mismatch; submit the complete array")
+        for idx in shard_indices(n, task, size):
             offline.extract(root, idx, workers=8)
     else:
         offline.gather(root, workers=20, pixel_threshold=512)

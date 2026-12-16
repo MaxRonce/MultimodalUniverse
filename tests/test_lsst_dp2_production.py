@@ -98,3 +98,12 @@ def test_batching():
     groups = list(prod.batches(ready))
     assert [len(g) for g in groups] == [50, 50, 50, 50, 1]
     assert {k: v for group in groups for k, v in group.items()} == ready
+
+
+@pytest.mark.parametrize("size", [1, 16, 32, 64, 512])
+def test_shards_assigned_exactly_once(size):
+    for n in (3, 512, 1031):
+        assigned = [i for task in range(size) for i in prod.shard_indices(n, task, size)]
+        assert sorted(assigned) == list(range(n))
+    with pytest.raises(ValueError):
+        prod.shard_indices(10, size, size)

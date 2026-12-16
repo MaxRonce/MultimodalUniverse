@@ -11,6 +11,15 @@ export PY=$HOME/MultimodalUniverse/.venv/bin/python
 mkdir -p "$ROOT"/{logs,tmp}
 log=$ROOT/logs
 action=${1:-inventory}
+export DP2_ARRAY_SIZE=${DP2_ARRAY_SIZE:-32}
+if [[ "$action" == build || "$action" == resume ]]; then
+    parallel=${DP2_PARALLEL:-32}
+    if ! [[ "$DP2_ARRAY_SIZE" =~ ^[1-9][0-9]{0,2}$ && "$parallel" =~ ^[1-9][0-9]{0,2}$ ]]; then
+        echo 'Use positive integers (1-999) for DP2_ARRAY_SIZE and DP2_PARALLEL' >&2
+        exit 2
+    fi
+    if (( parallel > DP2_ARRAY_SIZE )); then parallel=$DP2_ARRAY_SIZE; fi
+fi
 if [[ "$action" == status ]]; then
     squeue -u "$USER" -n dp22-inv,dp22-tap,dp22-img,dp22-hats -o '%.22i %.12j %.2t %.12M %.30R'
     [[ ! -f "$ROOT/coverage.json" ]] || cat "$ROOT/coverage.json"
@@ -83,7 +92,7 @@ else
     [[ -f "$ROOT/inputs/plan.json" ]] || { echo 'Run build to finish TAP first'; exit 1; }
 fi
 if [[ "$action" != gather ]]; then
-    submit img extract -c 8 --mem=48G -t 2-00:00:00 --array="0-511%${DP2_PARALLEL:-32}" "${dep[@]}"
+    submit img extract -c 8 --mem=48G -t 6-23:00:00 --array="0-$((DP2_ARRAY_SIZE-1))%$parallel" "${dep[@]}"
     dep=(--dependency="afterok:$id" --kill-on-invalid-dep=yes)
 fi
 submit hats gather -c 32 --mem=384G -t 6-23:00:00 "${dep[@]}"
