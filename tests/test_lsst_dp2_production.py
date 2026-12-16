@@ -1,0 +1,99 @@
+import pytest
+from astropy.table import Table
+
+from scripts.lsst_dp2 import offline_cutouts as offline
+from scripts.lsst_dp2 import rusty_production as prod
+
+
+def catalog():
+    return Table(
+        {
+            "objectId": [1, 2],
+            "coord_ra": [1.0, 2.0],
+            "coord_dec": [0.0, 0.0],
+            "tract": [1, 1],
+            "patch": [3, 3],
+            "i_cModelMag": [21.0, 21.9],
+            "i_extendedness": [1, 1],
+            "griz_model_extendedness": [0.8, 1.0],
+            "sersic_reff_major": [0.2, 0.3],
+        }
+    )
+
+
+def test_cuts_and_counts():
+    t = catalog()
+    prod.validate_batch(t, {(1, 3): 2})
+    with pytest.raises(ValueError):
+        prod.validate_batch(t, {(1, 4): 2})
+    for key, value in [
+        ("objectId", 2),
+        ("i_cModelMag", 22.0),
+        ("i_extendedness", 0),
+        ("griz_model_extendedness", 0.79),
+    ]:
+        t = catalog()
+        t[key][0] = value
+        with pytest.raises(ValueError):
+            prod.validate_batch(t, {(1, 3): 2})
+
+
+def test_freeze(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    root = tmp_path / "prod"
+    root.mkdir()
+    for i in range(7):
+        db = (
+            raw
+            / ("lsst_dp2_raw" + (f"_ext{i:02}" if i else ""))
+            / "download_manifest.sqlite"
+        )
+        db.parent.mkdir(parents=True)
+        rows = [
+            {
+                "tract": 1,
+                "patch": 3,
+                "band": b,
+                "output_path": "/local/file",
+                "sha256": "abc",
+                "dataset_id": "id",
+                "s_resolution": None,
+                "mask_planes": "SAT,NO_DATA",
+                "status": "complete" if b == "i" else "unavailable",
+            }
+            for b in prod.BANDS
+        ]
+        offline._write_manifest(db, rows if i == 0 else [])
+    monkeypatch.setattr(prod, "EXPECTED", 3)
+    inv = Table({"tract": [1, 2], "patch": [3, 4], "n_objects": [2, 1]})
+    monkeypatch.setattr(
+        prod,
+        "run_async_query",
+        lambda s, q, *a: inv if q == prod.INVENTORY else catalog(),
+    )
+    monkeypatch.setattr(
+        prod,
+        "discover_columns",
+        lambda s: (
+            set(catalog().colnames)
+            | {
+                f"{b}_{f}"
+                for b in prod.BANDS
+                for f in ("psfFlux", "psfFluxErr", "cModelFlux", "cModelFluxErr")
+            }
+        ),
+    )
+    summary, ready, mirrors = prod.inventory(raw, root, None)
+    assert summary["excluded_objects"] == 1
+    assert summary["objects"] == 2
+    prod.freeze(root, None, summary, ready, mirrors)
+    plan = offline.load_plan(root)
+    assert plan["objects"] == 2
+    offline._shard_inputs(root, plan["shards"][0])
+
+
+def test_batching():
+    ready = {(1, i): 1000 for i in range(201)}
+    groups = list(prod.batches(ready))
+    assert [len(g) for g in groups] == [50, 50, 50, 50, 1]
+    assert {k: v for group in groups for k, v in group.items()} == ready
