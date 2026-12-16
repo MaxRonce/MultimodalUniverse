@@ -6,7 +6,8 @@ from astropy.wcs import WCS
 from scripts.lsst_dp2.audit_rubin import original, sky, verify
 
 
-def test_edge_and_bad_pixels(tmp_path):
+@pytest.mark.parametrize("sat", ["SAT", "SATURATED"])
+def test_edge_and_bad_pixels(tmp_path, sat):
     wcs = WCS(naxis=2)
     wcs.wcs.crpix = [41, 41]
     wcs.wcs.crval = [12, 0]
@@ -18,12 +19,13 @@ def test_edge_and_bad_pixels(tmp_path):
     var.header["BUNIT"] = "nJy2"
     var.data[10, 10] = 0
     mask = fits.ImageHDU(np.zeros_like(data, dtype="i4"), name="MASK")
-    mask.header["MP_SAT"] = 1
+    mask.header["MP_" + sat] = 1
     mask.header["MP_NO_DATA"] = 2
     mask.data[20, 20] = 2
     path = tmp_path / "coadd.fits"
     fits.HDUList([fits.PrimaryHDU(), image, var, mask]).writeto(path)
-    raw = original(path, dict(ra=12.0, dec=0.0), dict(SAT=1, NO_DATA=2))
+    raw, mapping = original(path, dict(ra=12.0, dec=0.0))
+    assert mapping == {sat: 1, "NO_DATA": 2}
     f, _, bits, valid = raw
     assert valid.sum() == 9998
     verify(raw, f, valid / 4, bits, valid)

@@ -14,6 +14,14 @@ from astropy.nddata import Cutout2D
 from astropy.wcs import WCS
 
 from scripts.lsst_dp2.common import BANDS, coadd_path, mask_plane_mapping
+from scripts.lsst_dp2.coadd import MASK_PLANE_ALIASES
+
+
+def plane(mapping, name):
+    return next(
+        (mapping[n] for n in MASK_PLANE_ALIASES.get(name, (name,)) if n in mapping),
+        None,
+    )
 
 
 def sky(f, w, good):
@@ -37,7 +45,7 @@ def sky(f, w, good):
     return int(outer.sum()), sigma, rho
 
 
-def original(path, row, stored_mapping):
+def original(path, row):
     # Reconstruct each plane independently of make_stamp, including edge padding.
     with fits.open(path, memmap=True) as hdus:
         sci = next(h for h in hdus if h.name in ("IMAGE", "SCI", "SCIENCE"))
@@ -47,8 +55,6 @@ def original(path, row, stored_mapping):
         if units != ("nJy", "nJy2"):
             raise ValueError(f"Check FITS units {units}: {path}")
         mapping = mask_plane_mapping(hdus[0].header, sci.header, mask.header)
-        if mapping != stored_mapping or not {"SAT", "NO_DATA"} <= mapping.keys():
-            raise ValueError(f"Unexpected mask planes: {path}")
         pos = SkyCoord(row["ra"], row["dec"], unit="deg")
 
         def crop(hdu, fill):
@@ -66,12 +72,12 @@ def original(path, row, stored_mapping):
         v = crop(var, np.nan).astype(float)
         bits = crop(mask, 0).astype(np.int32)
     bad = sum(
-        1 << mapping[key]
+        1 << index
         for key in ("BAD", "SAT", "NO_DATA", "SUSPECT", "UNMASKEDNAN")
-        if key in mapping
+        if (index := plane(mapping, key)) is not None
     )
     valid = np.isfinite(f) & np.isfinite(v) & (v > 0) & ((bits & bad) == 0)
-    return f, v, bits, valid
+    return (f, v, bits, valid), mapping
 
 
 def verify(raw, f, w, bits, mask):
@@ -97,6 +103,9 @@ def audit(args):
     rng = random.Random(42)
     samples = {}
     checks = dict.fromkeys(BANDS, 0)
+    map_errors = 0
+    verified_pixels = 0
+    max_error = 0.0
     with args.out.open("x", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(
@@ -155,16 +164,41 @@ def audit(args):
                     source = next((p for p in paths if p.is_file()), None)
                     if not source:
                         raise FileNotFoundError(paths)
-                    raw = original(source, row, mapping)
+                    raw, fits_mapping = original(source, row)
+                    if mask.any():
+                        product = w[mask] * raw[1][mask]
+                        if not np.allclose(product, 1, rtol=2e-6, atol=0):
+                            raise ValueError(
+                                f"ivar * FITS variance mismatch: {source}, "
+                                f"range={product.min()}..{product.max()}"
+                            )
+                        verified_pixels += product.size
+                        max_error = max(max_error, float(np.max(np.abs(product - 1))))
+                    if mapping != fits_mapping or any(
+                        plane(fits_mapping, key) is None for key in ("SAT", "NO_DATA")
+                    ):
+                        map_errors += 1
+                        if map_errors <= 3:
+                            print(
+                                f"Mask metadata mismatch: {source} FITS={fits_mapping} "
+                                f"HATS={mapping}",
+                                flush=True,
+                            )
+                        mapping = fits_mapping
                     try:
                         verify(raw, f, w, bits, mask)
                     except ValueError as exc:
+                        print(
+                            f"Checked ivar on {verified_pixels:,} stored valid pixels; "
+                            f"max abs(ivar * variance - 1)={max_error:.3g}",
+                            flush=True,
+                        )
                         raise ValueError((row["object_id"], source, str(exc))) from exc
                     checks[band] += int(mask.any())
                 reject = sum(
-                    1 << mapping[name]
+                    1 << index
                     for name in ("DETECTED", "DETECTED_NEGATIVE", "INTRP", "CR", "EDGE")
-                    if name in mapping
+                    if (index := plane(mapping, name)) is not None
                 )
                 for label, good in [
                     ("valid", mask),
@@ -184,6 +218,11 @@ def audit(args):
                 print(f"{k + 1} partitions sampled", flush=True)
                 stream.flush()
     print("FITS comparisons with valid pixels:", checks)
+    print(
+        f"Checked ivar on {verified_pixels:,} stored valid pixels; "
+        f"max abs(ivar * variance - 1)={max_error:.3g}"
+    )
+    print("Mask metadata mismatches:", map_errors)
     for key, values in sorted(samples.items()):
         s, rho = np.asarray(values).T
         print(
@@ -195,6 +234,8 @@ def audit(args):
             "rho_x=",
             round(np.nanmedian(rho), 3),
         )
+    if map_errors:
+        raise SystemExit("FAIL: check FITS and HATS mask metadata above")
     if not all(checks.values()) or any((b, "sky") not in samples for b in BANDS):
         raise SystemExit("Incomplete band coverage; increase --samples or --fits")
     print("PASS: sampled FITS to HATS conversion only; noise calibration not certified")
