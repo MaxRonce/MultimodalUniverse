@@ -1,11 +1,11 @@
 """Publish the December 2026 Rusty Roman build and optionally remove its staging files."""
 
 import argparse
-import ctypes
 import json
 import os
 from pathlib import Path
 import shutil
+import uuid
 
 from filelock import FileLock
 import pyarrow.parquet as pq
@@ -26,13 +26,22 @@ def require(condition, message):
 
 
 def move(source, target):
-    """Atomic no-clobber rename on Rocky Linux. Never fall back to copying TB."""
+    """Reserve an absent directory, then rename over our empty reservation on Linux."""
     require(source.is_dir() and not source.is_symlink(), f"Unexpected source: {source}")
-    require(not os.path.lexists(target), f"Destination exists: {target}")
-    rename = ctypes.CDLL(None, use_errno=True).renameat2
-    if rename(-100, os.fsencode(source), -100, os.fsencode(target), 1):
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), f"{source} -> {target}")
+    # Ceph clients may reject renameat2(RENAME_NOREPLACE) with EINVAL.
+    # mkdir is exclusive, including for an existing empty destination.
+    target.mkdir(mode=0o700, exist_ok=False)
+    reserved = target.lstat()
+    try:
+        os.rename(source, target)
+    except OSError:
+        # Never recursively remove anything, even on a cross-device failure.
+        try:
+            if os.path.samestat(reserved, target.lstat()):
+                target.rmdir()
+        except OSError as cleanup:
+            print(f"Check reservation {target}: {cleanup}", flush=True)
+        raise
     print(f"Moved {source} -> {target}", flush=True)
 
 
@@ -57,6 +66,7 @@ def publish(clean):
         require(not os.path.lexists(ARCHIVE), f"Archive exists: {ARCHIVE}")
         for directory in (root / "mmu", work / "parquet", source, raw):
             require(directory.resolve() == directory, f"Unexpected symlink: {directory}")
+        print("Checking HDF5 inventory and Parquet metadata", flush=True)
         paths, info = inventory(root)
         require(info == {"candidates": N, "source_sha256": DIGEST}, "Changed HDF5 inputs")
         require(len(paths) == len(set(paths)) == 1050, "Unexpected input list")
@@ -68,11 +78,12 @@ def publish(clean):
             require(set(group) == set(directory.glob(pattern)), "Unexpected staging files")
             require(all(p.resolve() == p and p.is_file() for p in group), "Unexpected staged path")
         require(sum(pq.read_metadata(p).num_rows for p in prepared) == N, "Invalid Parquet count")
+        print(f"Checking IDs and coordinates for {N:,} candidates", flush=True)
         expected = source_coordinates(paths, N)
         cache = raw.is_dir() and next(raw.iterdir(), None) is not None
         print("Nonempty inventory/raw cache:", cache, flush=True)
         ARCHIVE.parent.mkdir(exist_ok=True)
-        stage = ARCHIVE.with_name(f".{ARCHIVE.name}-{os.getpid()}")
+        stage = ARCHIVE.with_name(f".{ARCHIVE.name}-{uuid.uuid4().hex}")
         stage.mkdir()
         for name in (
             "mosaics.json",
@@ -90,6 +101,7 @@ def publish(clean):
             shutil.copy2(RUN / "inventory/mosaics.json", stage / "inventory-mosaics.json")
         move(source, DEST)
         try:
+            print("Checking published HATS collection and LSDB read", flush=True)
             verified = validate(root, expected, info, collection=DEST)
             require(
                 verified["validated"] is True and verified["candidates"] == N, "Validation failed"
