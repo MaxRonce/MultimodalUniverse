@@ -15,7 +15,7 @@ case "${1:-push}" in
     while true; do
       date
       sacct -X -j "$id" --format=JobID,State,Elapsed,Timelimit,ExitCode || true
-      if [[ -f "$work/status.json" ]]; then
+      if [[ -f "$work/status.json" ]] && grep -Fq "\"job\": \"$id\"" "$work/status.json"; then
         "$py" -m json.tool "$work/status.json"
       fi
       tail -n 4 "$work/$id.log" 2>/dev/null || true
@@ -48,7 +48,24 @@ if [[ $ROMAN_HF_PREVIEW == 0 ]]; then
     if ! "$py" -c 'from huggingface_hub import get_token; import sys; sys.exit(not get_token())'; then
         "$work/venv/bin/hf" auth login
     fi
-    "$py" -c 'import inspect; from huggingface_hub import HfApi,get_token; a=HfApi(token=get_token()); print("HF user",a.whoami()["name"]); a.auth_check(repo_id="MaxRonce/MMU_Roman_WFI",repo_type="dataset",**({"write":True} if "write" in inspect.signature(a.auth_check).parameters else {}))'
+    export ROMAN_HF_KEY
+    ROMAN_HF_KEY=$(mktemp "$work/.hf-job-XXXXXXXX")
+    chmod 600 "$ROMAN_HF_KEY"
+    trap 'rm -f -- "$ROMAN_HF_KEY"' EXIT
+    "$py" - <<'PY'
+import inspect, os
+from huggingface_hub import HfApi, get_token
+token = get_token()
+if not token:
+    raise SystemExit("No Hugging Face token available on login node")
+api = HfApi(endpoint="https://huggingface.co", token=token)
+print("HF user", api.whoami()["name"])
+kw = {"write": True} if "write" in inspect.signature(api.auth_check).parameters else {}
+api.auth_check(repo_id="MaxRonce/MMU_Roman_WFI", repo_type="dataset", **kw)
+with open(os.environ["ROMAN_HF_KEY"], "w") as out:
+    out.write(token)
+PY
+    unset HF_TOKEN HUGGING_FACE_HUB_TOKEN
 fi
 export ROMAN_HF_SCRIPT="$PWD/push_roman_hf.py"
 test -s "$ROMAN_HF_SCRIPT"
@@ -60,9 +77,38 @@ umask 077
 cd "$ROMAN_HF_WORK"
 export HF_XET_CACHE="${SLURM_TMPDIR:-/tmp}/roman-xet-$SLURM_JOB_ID"
 export OMP_NUM_THREADS=1
-exec flock -n upload.lock ./venv/bin/python -u "$ROMAN_HF_SCRIPT"
+if [[ "$ROMAN_HF_PREVIEW" == 1 ]]; then
+    exec flock -n upload.lock ./venv/bin/python -u "$ROMAN_HF_SCRIPT"
+fi
+# Consume the one-time credential before starting the inventory. No secret in sbatch.
+exec ./venv/bin/python -u - <<'PY'
+import fcntl, inspect, os, runpy, stat
+from pathlib import Path
+key = Path(os.environ.pop("ROMAN_HF_KEY"))
+with key.open() as stream:
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SystemExit("Unsafe HF credential permissions")
+    key.unlink()
+    token = stream.read().strip()
+if not token:
+    raise SystemExit("Empty job credential")
+lock = open("upload.lock", "a")
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+os.environ["HF_TOKEN"] = token
+os.environ["HF_ENDPOINT"] = "https://huggingface.co"
+from huggingface_hub import HfApi, get_token
+if get_token() != token:
+    raise SystemExit("Unexpected HF credential on compute node")
+api = HfApi(token=token)
+kw = {"write": True} if "write" in inspect.signature(api.auth_check).parameters else {}
+api.auth_check(repo_id="MaxRonce/MMU_Roman_WFI", repo_type="dataset", **kw)
+print("Compute node authenticated as", api.whoami()["name"], flush=True)
+runpy.run_path(os.environ["ROMAN_HF_SCRIPT"], run_name="__main__")
+PY
 SBATCH
 )
+trap - EXIT
 id=${id%%;*}
 echo "$id" > "$work/last-job"
 echo "Submitted $id"
