@@ -724,7 +724,10 @@ def test_offline_ready_patches_and_balancing():
         offline.ready_patches(rows + [rows[0]])
 
 
-def test_offline_snapshot_extract_gather_restart_and_arrow_parity(tmp_path):
+@pytest.mark.parametrize("recovery_mode", [False, True])
+def test_offline_snapshot_extract_gather_restart_and_arrow_parity(
+    tmp_path, recovery_mode, monkeypatch
+):
     from astropy.table import vstack
 
     source, root = tmp_path / "source", tmp_path / "offline"
@@ -791,12 +794,39 @@ def test_offline_snapshot_extract_gather_restart_and_arrow_parity(tmp_path):
     bad["flux"][0][0].pop()
     with pytest.raises(ValueError, match="ragged"):
         validate.image_from_arrow(pa.array([bad], type=scalar.type)[0])
-    final = offline.gather(root, workers=1, pixel_threshold=32)
+    if recovery_mode:
+        from scripts.lsst_dp2 import recover_hats as recovery
+
+        monkeypatch.setattr(recovery, "HIGHEST_ORDER", 7)
+        sentinel = root / "hats" / "old"
+        sentinel.parent.mkdir()
+        sentinel.touch()
+        original_finish = recovery.Window.finish
+
+        def interrupt(self, futures, stage_name, fail_fast=False):
+            original_finish(self, futures, stage_name, fail_fast)
+            raise RuntimeError("simulated failure")
+
+        with monkeypatch.context() as m:
+            m.setattr(recovery.Window, "finish", interrupt)
+            with pytest.raises(RuntimeError, match="simulated failure"):
+                recovery.recover(root, workers=1, limit=1)
+        final = recovery.recover(root, workers=1, limit=1)
+        assert sentinel.exists()
+        (root / "recovery_v1/validation_report.json").unlink()
+        reread = recovery.recover(root, workers=1, limit=1)
+        for key in final:
+            if not key.endswith("_seconds"):
+                assert reread[key] == final[key]
+        assert recovery.recover(root, workers=1, limit=1) == reread
+    else:
+        final = offline.gather(root, workers=1, pixel_threshold=32)
     assert final["status"] == "PASS"
     assert final["hats_rows"] == final["unique_object_ids"] == 2
     assert final["hats_image_records_checked"] > 0
     assert final["band_present_fractions"]["u"] == 0
-    assert offline.gather(root, workers=1, pixel_threshold=32) == final
+    if not recovery_mode:
+        assert offline.gather(root, workers=1, pixel_threshold=32) == final
     # A completed shard's input contract and data are immutable on restart.
     parquet_path = next((root / "shards/00000/parquet").glob("part-*.parquet"))
     contents = bytearray(parquet_path.read_bytes())
