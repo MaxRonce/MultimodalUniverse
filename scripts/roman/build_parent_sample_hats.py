@@ -163,12 +163,12 @@ def layout(coords):
     return 12, peak + 1
 
 
-def validate(root, expected, info):
+def validate(root, expected, info, *, collection=None):
     from hats import read_hats
     from hats.io.validation import is_valid_collection
     import lsdb
 
-    collection = root / "hats" / CATALOG
+    collection = collection if collection is not None else root / "hats" / CATALOG
     if not is_valid_collection(collection, strict=True, fail_fast=True, verbose=False):
         raise ValueError("Invalid Roman HATS collection")
     primary = read_hats(collection / CATALOG)
