@@ -273,6 +273,65 @@ def matches(remote, path, digest):
         f"blob {size}\0".encode() + path.read_bytes()).hexdigest()
 
 
+def prepare_hub(api, head, items, files, readme, done):
+    """Commit tracking rules first so preupload uses them on the next request."""
+    from huggingface_hub import hf_hub_download
+
+    def remote_bytes(name):
+        if name not in items:
+            return b""
+        return Path(hf_hub_download(**ARGS, filename=name, revision=head,
+                                    endpoint="https://huggingface.co",
+                                    token=api.token)).read_bytes()
+
+    rules = remote_bytes(".gitattributes")
+    patterns = ("*.fits", "_metadata", "_common_metadata",
+                "gallery/*.png")
+    lines = [f"{p} filter=lfs diff=lfs merge=lfs -text".encode() for p in patterns]
+    missing = [line for line in lines if line not in rules.splitlines()]
+    if missing:
+        state.update(stage="configuring binary storage")
+        if rules and not rules.endswith(b"\n"):
+            rules += b"\n"
+        rules += b"\n".join(missing) + b"\n"
+        op = CommitOperationAdd(path_in_repo=".gitattributes", path_or_fileobj=rules)
+        head = api.create_commit(**ARGS, revision="main", parent_commit=head,
+            operations=[op], commit_message="Track Roman FITS, Parquet metadata and gallery via Xet").oid
+        print("Committed binary tracking rules", head, flush=True)
+
+    # Keep a partial release identifiable even if a later data batch fails.
+    current = remote_bytes("README.md")
+    if len(current.strip()) <= 32 or b"<!-- roman-upload-in-progress -->" in current:
+        draft = readme.read_text(encoding="utf-8").replace(
+            "# Roman WFI · Multimodal Universe\n",
+            "# Roman WFI · Multimodal Universe\n\n"
+            "<!-- roman-upload-in-progress -->\n"
+            "> **Partial upload.** Statistics describe the full source catalog. "
+            "Some sky partitions and HATS margins are still missing on the Hub. "
+            "Wait for the verified release before performing population analyses.\n",
+            1).replace("[SHA-256 manifest](./SHA256SUMS)", "Checksums pending").encode()
+        ops = [CommitOperationAdd(path_in_repo=k, path_or_fileobj=str(p))
+               for k, p in files.items() if k.startswith("gallery/") and k not in done]
+        if current != draft:
+            ops.append(CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=draft))
+        if ops:
+            state.update(stage="publishing preliminary card")
+            head = api.create_commit(**ARGS, revision="main", parent_commit=head,
+                operations=ops, commit_message="Document partial Roman upload with full-sample statistics").oid
+            print("Preliminary card published", head, flush=True)
+    return head
+
+
+def priority(key):
+    if key.endswith(".fits"):
+        return 0
+    if key.endswith(("/_metadata", "/_common_metadata")):
+        return 1
+    if key.startswith("hats/roman_wfi/"):
+        return 2
+    return 3
+
+
 def publish(files, readme):
     token = get_token()
     require(token, "Log in with hf auth login first")
@@ -325,6 +384,13 @@ def publish(files, readme):
     state.update(stage="listing Hub")
     head, items = tree()
     done = verify(items)
+    if len(done) < len(files):
+        new_head = prepare_hub(api, head, items, files, readme, done)
+        if new_head != head:
+            head, items = tree()
+            require(head == new_head, "Hub changed concurrently. Restart to recheck.")
+            done = verify(items)
+        files = dict(sorted(files.items(), key=lambda pair: priority(pair[0])))
     progress(done, "resume")
     failures = 0
     while len(done) < len(files):
@@ -333,6 +399,8 @@ def publish(files, readme):
         for k, p in files.items():
             if k in done:
                 continue
+            if ops and priority(k) != priority(ops[0].path_in_repo):
+                break
             state.update(stage="hashing", current=k)
             require(fingerprint(p) == sig[k], f"Source changed {k}")
             op = CommitOperationAdd(path_in_repo=k, path_or_fileobj=str(p))
