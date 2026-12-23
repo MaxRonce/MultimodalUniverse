@@ -38,11 +38,18 @@ fi
 py="$("$py" -c 'import sys; import numpy, scipy, matplotlib, pyarrow.parquet; print(sys.executable)')"
 export SHOWCASE_PY="$py" SHOWCASE_SCRIPT="$here/roman_showcase.py" SHOWCASE_ROOT="$root"
 export SHOWCASE_ROMAN="$roman" SHOWCASE_LIMIT="$limit" SHOWCASE_DIR="$out"
+export NATIVE_FROM="${NATIVE_FROM:-}"
+if [[ -n "$NATIVE_FROM" ]]; then
+    [[ "$NATIVE_FROM" =~ ^[0-9]+$ && -s "$out/$NATIVE_FROM/provenance.json" ]] || { echo "Missing prior job provenance"; exit 1; }
+fi
 job=$(sbatch --parsable --export=ALL --job-name=roman-showcase -p "${ROMAN_PARTITION:-gen}" \
     --cpus-per-task=4 --mem=32G --time=02:00:00 --output="$out/%j.log" <<'JOB'
 #!/usr/bin/env bash
 set -euo pipefail
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
+if [[ -n "$NATIVE_FROM" ]]; then
+    exec "$SHOWCASE_PY" -u "$(dirname "$SHOWCASE_SCRIPT")/native_showcase.py" "$SHOWCASE_DIR/$NATIVE_FROM/provenance.json" "$SHOWCASE_DIR/$SLURM_JOB_ID"
+fi
 exec "$SHOWCASE_PY" -u "$SHOWCASE_SCRIPT" --root "$SHOWCASE_ROOT" --roman "$SHOWCASE_ROMAN" \
     --limit "$SHOWCASE_LIMIT" --out "$SHOWCASE_DIR/$SLURM_JOB_ID"
 JOB
