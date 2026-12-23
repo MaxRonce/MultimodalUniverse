@@ -6,12 +6,17 @@ import json
 import os
 import time
 import threading
+import sys
 from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import pyarrow.parquet as pq
 from huggingface_hub import HfApi, CommitOperationAdd, get_token
+
+# The launcher uses runpy from the release directory on Rusty.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from update_roman_release import RIGHTS, enhance
 
 BASE = Path("/mnt/ceph/users/polymathic")
 ROOT = BASE / "MultimodalUniverse_v1.6/MMU_Roman_WFI"
@@ -309,7 +314,8 @@ def prepare_hub(api, head, items, files, readme, done):
             "> **Partial upload.** Statistics describe the full source catalog. "
             "Some sky partitions and HATS margins are still missing on the Hub. "
             "Wait for the verified release before performing population analyses.\n",
-            1).replace("[SHA-256 manifest](./SHA256SUMS)", "Checksums pending").encode()
+            1).replace("[SHA-256 manifest](./SHA256SUMS)", "Checksums pending").replace(
+                "[Reuse notice](./LICENSE)", "").encode()
         ops = [CommitOperationAdd(path_in_repo=k, path_or_fileobj=str(p))
                for k, p in files.items() if k.startswith("gallery/") and k not in done]
         if current != draft:
@@ -445,7 +451,12 @@ def publish(files, readme):
     require(all(fingerprint(p) == sig[k] for k, p in files.items()), "Changed local collection")
     manifest = WORK / "SHA256SUMS"
     manifest.write_text("".join(f"{hashes[k][1]}  {k}\n" for k in sorted(files)))
-    docs = {"README.md": readme, "SHA256SUMS": manifest}
+    notice = WORK / "LICENSE"
+    notice.write_text(RIGHTS, encoding="utf-8")
+    if "LICENSE" in items:
+        require(matches(items["LICENSE"], notice, hashlib.sha256(notice.read_bytes()).hexdigest()),
+                "Existing LICENSE differs. Review before publishing.")
+    docs = {"README.md": readme, "SHA256SUMS": manifest, "LICENSE": notice}
     operations = []
     for k, p in docs.items():
         if k not in items or not matches(items[k], p, hashlib.sha256(p.read_bytes()).hexdigest()):
@@ -469,7 +480,7 @@ def main():
         files, parts, config = inventory()
         stats = statistics(parts)
         readme = WORK / "README.md"
-        readme.write_text(card(files, config, stats), encoding="utf-8")
+        readme.write_text(enhance(card(files, config, stats)), encoding="utf-8")
         state.update(total_GB=round(sum(p.stat().st_size for p in files.values())/1e9, 2))
         if os.environ.get("ROMAN_HF_PREVIEW") == "1":
             state.update(stage="PREVIEW ONLY", card=str(readme))
