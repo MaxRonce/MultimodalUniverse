@@ -16,7 +16,7 @@ from huggingface_hub import HfApi, CommitOperationAdd, get_token
 
 # The launcher uses runpy from the release directory on Rusty.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from update_roman_release import RIGHTS, enhance
+from update_roman_release import RIGHTS, enhance, MARGIN_FILES, portable_margin
 
 BASE = Path("/mnt/ceph/users/polymathic")
 ROOT = BASE / "MultimodalUniverse_v1.6/MMU_Roman_WFI"
@@ -80,7 +80,15 @@ def inventory():
         } or p.name in {"properties", "collection.properties", "_metadata",
                         "_common_metadata", "_SUCCESS", "hats.properties"}),
                 f"Inspect unexpected file before publishing: {rel}")
-        files[PREFIX + rel.as_posix()] = p
+        key = PREFIX + rel.as_posix()
+        if key in MARGIN_FILES:
+            # Stage portable copies, preserving the original Rusty collection.
+            staged = WORK / ("public-" + p.name)
+            content = portable_margin(p.read_bytes())
+            if not staged.exists() or staged.read_bytes() != content:
+                staged.write_bytes(content)
+            p = staged
+        files[key] = p
     parts = sorted(ROOT.glob(PATTERN))
     require(len(parts) == 1832, f"Found {len(parts)} primary partitions")
     for label in ["03-05", "05-10", "10-20", "20-30", "30-50", "50-100", "100+"]:
@@ -314,8 +322,8 @@ def prepare_hub(api, head, items, files, readme, done):
             "> **Partial upload.** Statistics describe the full source catalog. "
             "Some sky partitions and HATS margins are still missing on the Hub. "
             "Wait for the verified release before performing population analyses.\n",
-            1).replace("[SHA-256 manifest](./SHA256SUMS)", "Checksums pending").replace(
-                "[Reuse notice](./LICENSE)", "").encode()
+            1).replace(f"[SHA-256 manifest]({URL}/blob/main/SHA256SUMS)", "Checksums pending").replace(
+                f"[Reuse notice]({URL}/blob/main/LICENSE)", "").encode()
         ops = [CommitOperationAdd(path_in_repo=k, path_or_fileobj=str(p))
                for k, p in files.items() if k.startswith("gallery/") and k not in done]
         if current != draft:
