@@ -4,14 +4,31 @@ set -euo pipefail
 root="${1:?Usage: bash scripts/roman/submit_showcase.sh DATA_ROOT [LIMIT]}"
 limit="${2:-50}"
 here="$(cd "$(dirname "$0")" && pwd)"
-roman="${ROMAN_CATALOG_PATH:-$root/$USER/roman/quality/hats/roman_wfi}"
-[[ -d "$roman/dataset" ]] || { echo "Missing Roman catalogue: $roman" >&2; exit 1; }
+roman="${ROMAN_CATALOG_PATH:-$root/MultimodalUniverse_v1.6/MMU_Roman_WFI/roman_wfi}"
+if [[ -z "${ROMAN_CATALOG_PATH:-}" && ! -d "$roman/dataset" ]]; then
+    roman="$root/$USER/roman/quality/hats/roman_wfi/roman_wfi"
+fi
+if [[ ! -d "$roman/dataset" && -d "$roman/roman_wfi/dataset" ]]; then
+    roman="$roman/roman_wfi"
+fi
+[[ -d "$roman/dataset" ]] || { echo "Missing Roman catalogue: $roman/dataset. Set ROMAN_CATALOG_PATH to the primary catalogue." >&2; exit 1; }
+echo "Roman catalogue: $roman"
 [[ -d "$root/MultimodalUniverse_v1.6" ]] || { echo "Missing MMU v1.6 under $root" >&2; exit 1; }
 [[ "$limit" =~ ^[1-9][0-9]*$ ]] || exit 2
 out="${SHOWCASE_OUT:-$PWD/showcase-runs}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-py="${ROMAN_PYTHON:-python3}"
+py="${ROMAN_PYTHON:-}"
+if [[ -z "$py" ]]; then
+    for marker in "$root/$USER/roman/inventory/"{python-path,hats-python-path}.txt; do
+        [[ -s "$marker" ]] || continue
+        candidate="$(cat "$marker")"
+        [[ -x "$candidate" ]] || continue
+        py="$candidate"
+        if "$py" -c 'import numpy, scipy, matplotlib, pyarrow.parquet' 2>/dev/null; then break; fi
+    done
+fi
+py="${py:-python3}"
 if ! "$py" -c 'import numpy, scipy, matplotlib, pyarrow.parquet' 2>/dev/null; then
     venv="$out/.venv"
     if [[ ! -x "$venv/bin/python" ]]; then "$py" -m venv "$venv"; fi
