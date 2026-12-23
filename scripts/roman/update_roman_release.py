@@ -1,5 +1,6 @@
 """Update the published Roman documentation or the existing W&B gallery on Rusty."""
 import argparse
+import hashlib
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -121,7 +122,42 @@ def check(ok, message):
         raise RuntimeError(message)
 
 
-def enhance(original):
+MARGIN_FILES = tuple("hats/roman_wfi_10arcs/" + name for name in ("properties", "hats.properties"))
+OLD_PRIMARY = "/mnt/ceph/users/polymathic/mronceray/roman/quality/hats/roman_wfi/roman_wfi"
+
+
+def portable_margin(raw):
+    text = raw.decode("utf-8")
+    keys = re.findall(r"^hats_primary_table_url=([^\r\n]*)", text, re.M)
+    check(keys in ([OLD_PRIMARY], ["../roman_wfi"]), "Unexpected margin reference")
+    check("obs_collection=roman_wfi_10arcs" in text and "dataproduct_type=margin" in text,
+          "Unexpected margin metadata")
+    return text.replace(OLD_PRIMARY, "../roman_wfi").encode()
+
+
+def repair_manifest(manifest, old, updated):
+    rows = manifest.decode().splitlines(keepends=True)
+    paths = set()
+    for i, row in enumerate(rows):
+        digest, sep, path = row.rstrip("\r\n").partition("  ")
+        check(sep and re.fullmatch("[a-f0-9]{64}", digest) and path not in paths,
+              "Malformed or duplicate SHA256SUMS entry")
+        paths.add(path)
+        if path in old:
+            check(hashlib.sha256(old[path]).hexdigest() == digest, f"Bad checksum for {path}")
+            rows[i] = hashlib.sha256(updated[path]).hexdigest() + row[64:]
+    check(len(paths) == 3725 and set(old) <= paths, "Unexpected release inventory")
+    return "".join(rows).encode()
+
+
+def public_card(text):
+    for name in ("LICENSE", "SHA256SUMS"):
+        text = text.replace(f"](./{name})", f"]({URL}/blob/main/{name})")
+        check(f"/blob/main/{name})" in text, "Missing file link " + name)
+    return text.replace("**8 filters**", "**8 filters across the sample, up to 7 per source**")
+
+
+def original_card(original):
     if "## Data rights and reuse" in original:
         return original
     anchor = "## Read a cutout without downloading the collection"
@@ -129,6 +165,10 @@ def enhance(original):
     check(original.count(anchor) == original.count(tail) == 1, "Unknown README layout")
     body = original.split(tail)[0].replace(anchor, ACCESS + anchor)
     return body + "#" + RIGHTS + "\n[Reuse notice](./LICENSE)\n\n" + CREDIT
+
+
+def enhance(original):
+    return public_card(original_card(original))
 
 
 def check_release(card):
@@ -153,24 +193,97 @@ def edit_hub(apply):
     check_release(base.decode())
     new = enhance(base.decode()).encode()
     current = read("README.md", head)
-    check(current in (base, new), "README edited since release. Review it before updating.")
-    docs = {"README.md": new, "LICENSE": RIGHTS.encode()}
+    check(current in (base, original_card(base.decode()).encode(), new),
+          "README edited since release. Review it before updating.")
+    old = {k: read(k, head) for k in MARGIN_FILES}
+    updated = {k: portable_margin(v) for k, v in old.items()}
+    manifest = repair_manifest(read("SHA256SUMS", head), old, updated)
+    docs = {"README.md": new, "LICENSE": RIGHTS.encode(), **updated, "SHA256SUMS": manifest}
     existing = {p.path for p in api.list_repo_tree(**kw, revision=head)}
     check({"SHA256SUMS", "products.csv", "hats", "gallery"} <= existing, "Missing release files")
     if "LICENSE" in existing:
         check(read("LICENSE", head) == docs["LICENSE"], "Existing LICENSE differs")
     changed = [k for k in docs if k not in existing or read(k, head) != docs[k]]
-    print("Documentation changes", changed)
+    print("Release metadata changes", changed)
     if not apply:
         print(new.decode())
         return
     if changed:
         head = api.create_commit(**kw, revision="main", parent_commit=head,
             operations=[CommitOperationAdd(path_in_repo=k, path_or_fileobj=docs[k]) for k in changed],
-            commit_message="Document Roman reuse, observing programs, citations and LSDB access").oid
+            commit_message="Repair public file links and make Roman margin paths portable with updated checksums").oid
     for name in docs:
         check(read(name, head) == docs[name], "Read-back failed for " + name)
     print("Verified", URL + "/commit/" + head)
+
+
+def smoke():
+    """Run on a compute node using the HATS venv, without HF credentials."""
+    import os
+    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        os.environ.pop(name, None)
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    import lsdb
+    import numpy as np
+    import requests
+
+    session = requests.Session()
+    session.trust_env = False
+
+    def get(url):
+        response = session.get(url, timeout=90)
+        response.raise_for_status()
+        return response
+
+    sha = get("https://huggingface.co/api/datasets/" + REPO + "/revision/main").json()["sha"]
+    root = URL + "/resolve/" + sha
+    print("Checking anonymous release", sha, flush=True)
+    card = get(root + "/README.md").text
+    check_release(card)
+    for name in ("LICENSE", "SHA256SUMS"):
+        link = URL + "/blob/main/" + name
+        check(link + ")" in card, "Missing public link " + name)
+        get(link)
+    meta = {k: get(root + "/" + k).content for k in MARGIN_FILES}
+    check(all(portable_margin(v) == v for v in meta.values()), "Stale margin metadata")
+    repair_manifest(get(root + "/SHA256SUMS").content, meta, meta)
+    print("README links, margin files and manifest OK", flush=True)
+    main = root + "/hats/roman_wfi"
+    margin = root + "/hats/roman_wfi_10arcs"
+    cols = ["object_id", "ra", "dec", "n_filters", "snr_f158"]
+    catalog = lsdb.open_catalog(main, columns=cols, margin_cache=margin)
+    check(catalog.margin is not None, "Missing margin")
+    check(len(catalog.head(5)) == 5, "Failed scalar read")
+    print("LSDB primary and margin open, scalar read OK", flush=True)
+    images = lsdb.open_catalog(main, columns=["object_id", "ra", "dec", "image",
+                                            "n_filters", "band_present", "image_zeropoint"])
+    row = images.head(1).iloc[0]
+    im = row["image"]
+    bands = [str(x).lower() for x in im["band"]]
+    check(bands == [b.lower() for b in BANDS], f"Unexpected band order {bands}")
+
+    def cube(key, dtype):
+        planes = [np.stack(plane).astype(dtype, copy=False) for plane in im[key]]
+        data = np.stack(planes)
+        check(data.shape == (8, 160, 160), f"Invalid {key} shape {data.shape}")
+        return data
+
+    flux = cube("flux", float)
+    ivar = cube("ivar", float)
+    valid = cube("mask", bool)
+    check(np.isfinite(flux).all() and np.isfinite(ivar).all() and (ivar >= 0).all(),
+          "Invalid flux or inverse variance")
+    check(np.array_equal(ivar > 0, valid), "Mask polarity or weights inconsistent")
+    present = valid[:, 79:81, 79:81].any(axis=(1, 2))
+    check(np.array_equal(present, row["band_present"]) and
+          1 <= present.sum() == row["n_filters"], "Inconsistent coverage")
+    check(np.allclose(np.array(list(im["scale"]), float)[present], 0.055) and
+          np.allclose(np.asarray(row["image_zeropoint"], float)[present], 31.4),
+          "Unexpected scale or AB zeropoint")
+    check(get("https://huggingface.co/api/datasets/" + REPO + "/revision/main").json()["sha"] == sha,
+          "Release changed during test. Run smoke again.")
+    print("PASS Roman public LSDB", sha, row["object_id"], flux.shape,
+          "covered", np.array(bands)[present].tolist(), flush=True)
 
 
 def metrics(card):
@@ -242,7 +355,10 @@ MMU paper — https://arxiv.org/abs/2412.02527
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=["hf", "wandb"])
+    parser.add_argument("target", choices=["hf", "wandb", "smoke"])
     parser.add_argument("--apply", action="store_true", help="Write and verify. Default is preview.")
     args = parser.parse_args()
-    (edit_hub if args.target == "hf" else edit_wandb)(args.apply)
+    if args.target == "smoke":
+        smoke()
+    else:
+        (edit_hub if args.target == "hf" else edit_wandb)(args.apply)
